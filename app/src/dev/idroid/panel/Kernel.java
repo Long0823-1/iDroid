@@ -95,6 +95,7 @@ final class Kernel {
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        HapticLink.resetBootMute();  // suppress boot-time vibration until the user interacts
         OrientationLockSync.forget(c);
         SafeModeNotice.forget(c);
         new InstallJobs(home).discardPreviews();

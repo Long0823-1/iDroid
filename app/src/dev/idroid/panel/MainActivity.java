@@ -451,7 +451,30 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+                && HomeReady.isSince(this, 0)) {
+            HapticLink.onUserInteraction();
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        int a = e.getActionMasked();
+        if ((a == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                || a == android.view.MotionEvent.ACTION_SCROLL)
+                && HomeReady.isSince(this, 0)) {
+            HapticLink.onUserInteraction();
+        }
+        return super.dispatchGenericMotionEvent(e);
+    }
+
+    @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getAction() == KeyEvent.ACTION_DOWN && HomeReady.isSince(this, 0)) {
+            HapticLink.onUserInteraction();
+        }
         if (!watch && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE)
                     || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)

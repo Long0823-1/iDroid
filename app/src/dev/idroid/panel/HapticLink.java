@@ -33,6 +33,17 @@ final class HapticLink implements Closeable {
     private static final int RATE = 48000;
     private static final int STOPPED_MS = 100;  // without a record: iOS stopped the actuator
     private static final int STARTED_MS = 3000;  // of the Home Screen: iOS has started
+    // Suppress boot-time haptics (e.g. charger-connected / startup vibration) until the user
+    // actually interacts with the booted guest.
+    private static volatile boolean bootMuted;
+
+    static void resetBootMute() {
+        bootMuted = true;
+    }
+
+    static void onUserInteraction() {
+        bootMuted = false;
+    }
 
     private final Context app;
     private final LocalSocket bound;
@@ -112,10 +123,15 @@ final class HapticLink implements Closeable {
         }
     }
 
+    private boolean canPlay() {
+        return !bootMuted && HomeReady.isSince(app, STARTED_MS);
+    }
+
     /** One connection's haptics, until it ends. Records arriving before the Home Screen
-     *  guard opens are read and discarded as they come (never queued for playback), and
-     *  detection starts fresh from the first record after the guard; a 30 s deadline stops
-     *  a boot that never reaches the guard from pinning this thread on the connection. */
+     *  guard opens (and before the first user interaction after a fresh boot) are read and
+     *  discarded as they come (never queued for playback), and detection starts fresh from
+     *  the first record after the guard; a 30 s deadline stops a boot that never reaches the
+     *  Home Screen from pinning this thread on the connection. */
     private void play(FileDescriptor fd) throws ErrnoException {
         HapticDetector detector = null;
         long deadline = System.currentTimeMillis() + 30_000;
@@ -126,9 +142,10 @@ final class HapticLink implements Closeable {
         try {
             while (!closed) {
                 if (detector == null) {
-                    if (HomeReady.isSince(app, STARTED_MS))
+                    if (canPlay())
                         detector = new HapticDetector(RATE, sink);
-                    else if (System.currentTimeMillis() > deadline) return;
+                    else if (!HomeReady.isSince(app, 0) && System.currentTimeMillis() > deadline)
+                        return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
                 if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
@@ -140,7 +157,7 @@ final class HapticLink implements Closeable {
                 // A record read while the guard was still closed may already postdate
                 // readiness (the poll above spanned it): start detection on it instead
                 // of discarding the first post-guard record.
-                if (detector == null && HomeReady.isSince(app, STARTED_MS))
+                if (detector == null && canPlay())
                     detector = new HapticDetector(RATE, sink);
                 if (detector != null) detector.feed(record, n);
             }

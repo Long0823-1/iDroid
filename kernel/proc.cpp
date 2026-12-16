@@ -458,7 +458,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
-  if (g_sileo_enabled && strstr(path_buf, "/var/jb/") &&
+  if (g_sileo_enabled &&
+      (!strncmp(path_buf, "/var/jb/", 8) || !strncmp(path_buf, "/private/var/jb/", 16)) &&
       strcmp(path_buf, "/var/jb/usr/bin/login") != 0 &&
       strcmp(path_buf, "/private/var/jb/usr/bin/login") != 0) {
     char hp[path::kMax];
@@ -1093,19 +1094,28 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax];
   char resolved_guest[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath, resolved_guest)) return trap::Sys::fail(e);
-  // Personal (Sileo opt-in only): a container app such as a file manager's
-  // terminal may posix_spawn a jailbreak binary under /var/jb. fork() itself
-  // stays denied for container apps, as apps probe for that failure.
-  const bool jb_spawn = g_sileo_enabled &&
-      (!strncmp(resolved_guest, "/var/jb/", 8) ||
-       !strncmp(resolved_guest, "/private/var/jb/", 16));
-  if (!jb_spawn && !may_fork()) {
-    // With SETEXEC (psa_flags, as below) no process is made.
+  bool resolved = false;
+  if (!may_fork()) {
+    // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
+    // (psa_flags, as below) no process is made.
     const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
     short psa_flags = 0;
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
-    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+    if (!(psa_flags & 0x40)) {
+      // Personal (Sileo opt-in only): a container app such as a file manager's
+      // terminal may posix_spawn a jailbreak binary under /var/jb. fork() itself
+      // stays denied for container apps, as apps probe for that failure.
+      bool jb_spawn = false;
+      if (g_sileo_enabled && path::resolve(gpath, true, hpath, resolved_guest) == 0) {
+        resolved = true;
+        jb_spawn = !strncmp(resolved_guest, "/var/jb/", 8) ||
+                   !strncmp(resolved_guest, "/private/var/jb/", 16);
+      }
+      if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
+    }
+  }
+  if (!resolved) {
+    if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 

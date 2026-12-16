@@ -11,6 +11,7 @@ namespace idroid::plain_forms {
 
 struct Lacks {
   bool address_pac, rcpc, cntpct;
+  bool pauth_lr = false, cpa = false;
 };
 
 // The plain form of w, which does what ikernel does for it in software where the address keys are
@@ -36,6 +37,25 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
       return off >= -256 ? 0xf8400000u | imm9 | regs : 0;
     }
   }
+  if (lacks.pauth_lr) {
+    if (w == 0xdac1a3feu || w == 0xdac1a7feu ||                 // PACIASPPC, PACIBSPPC
+        (w & 0xffc0001fu) == 0xf380001fu ||                     // AUTIASPPC, AUTIBSPPC #imm
+        (w & 0xfffffbe0u) == 0xdac193e0u)                       // AUTIASPPCR, AUTIBSPPCR Xm
+      return 0xd503201fu;
+    if ((w & 0xffc0001fu) == 0x5500001fu ||                     // RETAASPPC, RETABSPPC #imm
+        (w & 0xfffffbe0u) == 0xd75f0be0u)                       // RETAASPPCR, RETABSPPCR Xm
+      return 0xd65f03c0u;
+  }
+  if (lacks.cpa) {
+    if ((w & 0xffe0e000u) == 0x9a002000u && ((w >> 10) & 7u) <= 4u)
+      return 0x8b206000u | (w & 0x001f1fffu);  // ADDPT -> ADD UXTX
+    if ((w & 0xffe0e000u) == 0xda002000u && ((w >> 10) & 7u) <= 4u)
+      return 0xcb206000u | (w & 0x001f1fffu);  // SUBPT -> SUB UXTX
+    if ((w & 0xffe08000u) == 0x9b600000u)
+      return 0x9b000000u | (w & 0x001f7fffu);  // MADDPT -> MADD
+    if ((w & 0xffe08000u) == 0x9b608000u)
+      return 0x9b008000u | (w & 0x001f7fffu);  // MSUBPT -> MSUB
+  }
   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
   if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0
   return 0;
@@ -45,6 +65,8 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
+         (w & 0xffe0e000u) == 0x8b206000u || (w & 0xffe0e000u) == 0xcb206000u ||
+         (w & 0xffe00000u) == 0x9b000000u ||
          (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
 }
 

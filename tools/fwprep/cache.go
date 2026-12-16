@@ -52,6 +52,7 @@ type codePatch struct {
 	cpuApp      bool   // gate on the app's Metal device, not the window server's
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
+	keepWithGPU bool   // do not record original words in idroid-restore (needed on GPU too)
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -420,6 +421,26 @@ const (
 	insnRet        = 0xD65F03C0
 	insnRetaa      = 0xD65F0BFF
 	insnRetab      = 0xD65F0FFF
+	insnPaciasppc  = 0xDAC1A3FE
+	insnPacibsppc  = 0xDAC1A7FE
+	autSppcMask    = 0xFFC0001F
+	autSppc        = 0xF380001F // AUTIASPP{C} / AUTIBSPPC #imm16
+	autSppcrMask   = 0xFFFFFBE0
+	autSppcr       = 0xDAC193E0 // AUTIASPPCR / AUTIBSPPCR Xm
+	retSppcMask    = 0xFFC0001F
+	retSppc        = 0x5500001F // RETAASPPC / RETABSPPC #imm16
+	retSppcrMask   = 0xFFFFFBE0
+	retSppcr       = 0xD75F0BE0 // RETAASPPCR / RETABSPPCR Xm
+	cpaAddSubMask  = 0xFFE0E000
+	cpaAddpt       = 0x9A002000 // ADDPT Xd|SP, Xn|SP, Xm{, lsl #imm3}
+	cpaSubpt       = 0xDA002000 // SUBPT Xd|SP, Xn|SP, Xm{, lsl #imm3}
+	addUxtx        = 0x8B206000 // ADD Xd|SP, Xn|SP, Xm, UXTX #imm3
+	subUxtx        = 0xCB206000 // SUB Xd|SP, Xn|SP, Xm, UXTX #imm3
+	cpaMaddSubMask = 0xFFE08000
+	cpaMaddpt      = 0x9B600000 // MADDPT Xd, Xn, Xm, Xa
+	cpaMsubpt      = 0x9B608000 // MSUBPT Xd, Xn, Xm, Xa
+	insnMadd       = 0x9B000000
+	insnMsub       = 0x9B008000
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
 	authBranchMask = 0xFFDFF800
 	authBranchReg  = 0xD71F0800 // BRAA/BRAB/BLRAA/BLRAB Xn, Xm
@@ -508,15 +529,28 @@ func softPacga(w uint32) uint32 {
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
 	switch {
-	case w == insnRetaa || w == insnRetab:
+	case w == insnRetaa || w == insnRetab,
+		w&retSppcMask == retSppc,
+		w&retSppcrMask == retSppcr:
 		return insnRet
 	case w&authBranchMask == authBranchReg,
 		w&authBranchMask == authBranchZero && w&0x1F == 0x1F:
 		return insnBr | w&(1<<21) | w&(0x1F<<5)
 	case w&pacAutMask == pacAut,
 		w&pacAutMask == pacAutZero && (w>>5)&0x1F == 0x1F,
-		w&xpacdMask == xpacd:
+		w&xpacdMask == xpacd,
+		w == insnPaciasppc || w == insnPacibsppc,
+		w&autSppcMask == autSppc,
+		w&autSppcrMask == autSppcr:
 		return insnNop
+	case w&cpaAddSubMask == cpaAddpt && (w>>10)&7 <= 4:
+		return addUxtx | w&0x001F1FFF
+	case w&cpaAddSubMask == cpaSubpt && (w>>10)&7 <= 4:
+		return subUxtx | w&0x001F1FFF
+	case w&cpaMaddSubMask == cpaMaddpt:
+		return insnMadd | w&0x001F7FFF
+	case w&cpaMaddSubMask == cpaMsubpt:
+		return insnMsub | w&0x001F7FFF
 	case w&ldraaMask == ldraa:
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		off := (int32((w>>12)&0x1FF) - int32((w>>13)&0x200)) * 8 // S:imm9, signed, in bytes
@@ -677,17 +711,62 @@ var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
+// iPhone Duo (iPhone19,4 / V68AP, iOS 27.2.1 / 24B91034, arm64e_x1).
+// The first two entries (windowServerPatches) are CPU fallbacks whose pre-patch words
+// (already lowered from pacibsppc to NOP by rewriteCode) are recorded in idroid-restore
+// so ikernel restores Metal compositing when gpu-host is active. The remaining patches
+// stay active in both CPU and GPU modes (keepWithGPU: true).
+const duoCacheUUID = "fc6d6d5139133c879f9daff2afe3e936"
+
+var duoCodePatches = []codePatch{
+	// Window server CPU fallbacks (restored for GPU via idroid-restore):
+	// CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
+	{addr: 0x18428D57C, expect: []uint32{0xD503201F}, words: []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	// CAMetalContextCreate() -> return NULL
+	{addr: 0x18463BC0C, expect: []uint32{0xD503201F, 0xA9BE4FF4}, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// QuartzCore query_displays: 40 s retry budget (add x21, x19, x0, lsl #3).
+	{addr: 0x184360738, keepWithGPU: true, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
+	// CA::OGL::Context::push_surface: add missing surface instead of asserting.
+	{addr: 0x1842DA820, keepWithGPU: true, sum: "bfff5b033a094171170d69fe4582270ce990d598bb40c2d301fa97e73ea444d7",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, branch(0x1842DA828, 0x18437F990) | 0x80000000, branch(0x1842DA82C, 0x1842DA858)}},
+	// QuartzCore extended colors flag for clients (keep P3 asset catalogue matching with 8-bit FB).
+	{addr: 0x184363F0C, keepWithGPU: true, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
+		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// QuartzCore CA::OGL::MetalContext::get_surface: disable 90-degree rotated render-target optimization.
+	{addr: 0x1842DA26C, keepWithGPU: true, expect: []uint32{0x37101088}, words: []uint32{0xD503201F}},
+	// QuartzCore CA::WindowServer::IOMFBDisplay::framebuffer_pixel_format: bypass forced 10-bit XR10 ('b3a8')
+	// so CAEnableDeepFramebuffer: false selects 8-bit BGRA cleanly on Android Vulkan.
+	{addr: 0x1842D8088, keepWithGPU: true, sum: "3073589d5ac5f236b8462459ea163bd55042009a0d47b9e6bc8844db4b926801",
+		words: []uint32{0x14000004}},
+	// PencilKit +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]: return nil when device is nil.
+	{addr: 0x1CA1D8D0C, keepWithGPU: true, expect: []uint32{0xD503201F}, words: []uint32{cbz64(0x1CA1D8D0C, 1, 0x1CA210820)}},
+}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	duoCacheUUID:                       duoCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
 // present (via idroid-restore / idroid-restore-apps).
 var restoreForGPUByCache = map[string]bool{
 	"5d2c3c24243038ad87c8de1e45cab89c": true,
+	duoCacheUUID:                       true,
+}
+
+// mainCacheFile returns the path to the cache's main file in dir, supporting both
+// dyld_shared_cache_arm64e and arm64e_x1 (A20 Pro / iPhone Duo).
+func mainCacheFile(dir string) string {
+	for _, name := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
+		p := filepath.Join(dir, name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return filepath.Join(dir, "dyld_shared_cache_arm64e")
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -701,7 +780,7 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	f, err := os.Open(mainCacheFile(dir))
 	if err != nil {
 		return
 	}
@@ -856,7 +935,7 @@ const cpuAppsFile = "idroid-cpu-apps"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	main := mainCacheFile(dir)
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
@@ -988,7 +1067,7 @@ func applyCodePatches(b []byte) (int, error) {
 	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" {
+			if replaced.uuid != "" && !l.p.keepWithGPU {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
@@ -1230,7 +1309,7 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if _, err := os.Stat(mainCacheFile(d)); err == nil {
 			dir = d
 			break
 		}
@@ -1277,7 +1356,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if _, err := os.Stat(mainCacheFile(d)); err == nil {
 			dir = d
 			break
 		}
@@ -1295,7 +1374,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	at, err := imageAddresses(mainCacheFile(dir), pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -1403,7 +1482,7 @@ func refreshMacCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))

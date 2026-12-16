@@ -2386,7 +2386,7 @@ constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerCo
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
-constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A, kUsageHinge = 0x86;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -2925,6 +2925,32 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
   q.usage = 2;
   q.length = sizeof q.time;
   q.time = q.h.timestamp;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Foldable hinge angle event (IOKit kIOHIDEventTypeHingeAngle = 0x2c / 44):
+// double angleDegrees (+0x10), double mechanicalAngleDegrees (+0x18),
+// double velocityDegreesPerSecond (+0x20), uint8_t state (+0x28: 0 Unknown, 1 Closed, 2 Open).
+void hinge_angle_from_host(HidService& d, double angle_deg, uint8_t state, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    double angle_deg;
+    double mechanical_angle_deg;
+    double velocity_deg_per_s;
+    uint8_t state;
+    uint8_t pad[7];
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.size = sizeof q - offsetof(decltype(q), size);
+  q.type = 44;  // kIOHIDEventTypeHingeAngle (0x2c)
+  q.angle_deg = angle_deg;
+  q.mechanical_angle_deg = angle_deg;
+  q.velocity_deg_per_s = 0.0;
+  q.state = state;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -3519,6 +3545,15 @@ void input_from_host(const hostlink::Input& in) {
           g_trackpad.two_finger = false;
         }
       }
+    }
+  } else if (in.kind == hostlink::Input::kFold) {
+    const bool folded = in.a != 0;
+    const double angle = (in.x >= 0.0f && in.x <= 180.0f) ? static_cast<double>(in.x)
+                                                          : (folded ? 0.0 : 180.0);
+    const uint8_t state = folded ? 1 : 2;  // 1 = Closed, 2 = Open
+    logf("iokit: fold state -> %s (angle=%.1f)", folded ? "folded" : "unfolded", angle);
+    if (HidService* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
+      hinge_angle_from_host(*h, angle, state, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     // Only emit a HID transition when the switch actually moves: PanelLink sends the

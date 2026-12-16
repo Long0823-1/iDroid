@@ -46,6 +46,16 @@ var pauthCases = []struct {
 	{"pacga x0, x1, x2: left (Options.SoftPacga)", 0x9AC23020, 0},
 	{"fjcvtzs w0, d1: left", 0x1E7E0020, 0},
 	{"pacibsp: a hint, left", 0xD503237F, 0},
+	{"pacibsppc", 0xDAC1A7FE, insnNop},
+	{"paciasppc", 0xDAC1A3FE, insnNop},
+	{"autibsppc #-0xc8", 0xF3A0065F, insnNop},
+	{"autiasppc #-0x10", 0xF380009F, insnNop},
+	{"retabsppc #-0x58", 0x552002DF, 0xD65F03C0},
+	{"retaasppc #-0x20", 0x5500011F, 0xD65F03C0},
+	{"addpt x9, x8, x11, lsl #2 -> add uxtx", 0x9A0B2909, 0x8B2B6909},
+	{"subpt x3, x3, x4 -> sub uxtx", 0xDA042063, 0xCB246063},
+	{"maddpt x0, x1, x2, x3 -> madd", 0x9B620C20, 0x9B020C20},
+	{"msubpt x0, x1, x2, x3 -> msub", 0x9B628C20, 0x9B028C20},
 	{"ret", 0xD65F03C0, 0},
 }
 

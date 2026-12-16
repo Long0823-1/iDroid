@@ -25,6 +25,7 @@ namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_pauth_lr, g_cpa, g_cssc, g_mte;
 std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
 
@@ -136,14 +137,14 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_pauth_lr, g_cpa};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr && !l.cpa) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -169,7 +170,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr && !l.cpa) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -296,22 +297,206 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_PAuth_LR (PACIASPPC/PACIBSPPC, AUTIASPPC*/AUTIBSPPC*, RETAASPPC*/RETABSPPC*):
+// used throughout arm64e_x1 (A20 Pro / iPhone Duo) binaries. Address keys are disabled in
+// the guest, so signing/authentication is a no-op and authenticated returns jump to X30.
+bool pauth_lr(mcontext_t& m, uint32_t insn) {
+  if (insn == 0xdac1a3feu || insn == 0xdac1a7feu ||
+      (insn & 0xffc0001fu) == 0xf380001fu ||
+      (insn & 0xfffffbe0u) == 0xdac193e0u) {
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffc0001fu) == 0x5500001fu ||
+      (insn & 0xfffffbe0u) == 0xd75f0be0u) {
+    const uint64_t target = m.regs[30];
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+    m.pc = target;
+    return true;
+  }
+  return false;
+}
+
+// FEAT_CPA (ADDPT, SUBPT, MADDPT, MSUBPT): checked pointer arithmetic in arm64e_x1.
+bool cpa(mcontext_t& m, uint32_t insn) {
+  const unsigned rd = insn & 31u;
+  const unsigned rn = (insn >> 5) & 31u;
+  const unsigned rm = (insn >> 16) & 31u;
+  if (((insn & 0xffe0e000u) == 0x9a002000u || (insn & 0xffe0e000u) == 0xda002000u) &&
+      ((insn >> 10) & 7u) <= 4u) {
+    const unsigned shift = (insn >> 10) & 7u;
+    const uint64_t lhs = rn == 31 ? m.sp : m.regs[rn];
+    const uint64_t rhs = (rm == 31 ? 0ull : m.regs[rm]) << shift;
+    const uint64_t res = (insn & (1u << 30)) ? (lhs - rhs) : (lhs + rhs);
+    if (rd == 31) m.sp = res;
+    else m.regs[rd] = res;
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffe00000u) == 0x9b600000u) {  // MADDPT (bit 15 == 0) / MSUBPT (bit 15 == 1)
+    const unsigned ra = (insn >> 10) & 31u;
+    const uint64_t a = ra == 31 ? 0ull : m.regs[ra];
+    const uint64_t n = rn == 31 ? 0ull : m.regs[rn];
+    const uint64_t mv = rm == 31 ? 0ull : m.regs[rm];
+    const uint64_t prod = n * mv;
+    const uint64_t res = (insn & (1u << 15)) ? (a - prod) : (a + prod);
+    if (rd != 31) m.regs[rd] = res;
+    m.pc += 4;
+    return true;
+  }
+  return false;
+}
+
+// FEAT_CSSC (ABS, CNT, CTZ, SMAX, SMIN, UMAX, UMIN register & immediate): emitted in
+// arm64e_x1 binaries (dyld, QuartzCore, UIKitCore) without runtime capability checks.
+bool cssc(mcontext_t& m, uint32_t insn) {
+  const bool sf = (insn >> 31) != 0;
+  const unsigned rd = insn & 31u;
+  const unsigned rn = (insn >> 5) & 31u;
+  const auto read_reg = [&](unsigned r) -> uint64_t {
+    if (r == 31) return 0;
+    return sf ? m.regs[r] : static_cast<uint32_t>(m.regs[r]);
+  };
+  const auto write_reg = [&](unsigned r, uint64_t v) {
+    if (r != 31) m.regs[r] = sf ? v : static_cast<uint32_t>(v);
+  };
+  if ((insn & 0x7ffffc00u) == 0x5ac01800u) {  // CTZ
+    const uint64_t v = read_reg(rn);
+    const uint64_t res = sf ? static_cast<uint64_t>(std::countr_zero(v))
+                            : static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(v)));
+    write_reg(rd, res);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x7ffffc00u) == 0x5ac01c00u) {  // CNT
+    const uint64_t v = read_reg(rn);
+    const uint64_t res = sf ? static_cast<uint64_t>(std::popcount(v))
+                            : static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(v)));
+    write_reg(rd, res);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x7ffffc00u) == 0x5ac02000u) {  // ABS
+    const uint64_t v = read_reg(rn);
+    uint64_t res;
+    if (sf) {
+      const int64_t sv = static_cast<int64_t>(v);
+      res = sv < 0 ? static_cast<uint64_t>(0ull - v) : v;
+    } else {
+      const int32_t sv = static_cast<int32_t>(v);
+      res = sv < 0 ? static_cast<uint32_t>(0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+    }
+    write_reg(rd, res);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x7fe0f000u) == 0x1ac06000u) {  // SMAX/UMAX/SMIN/UMIN (reg)
+    const unsigned rm = (insn >> 16) & 31u;
+    const unsigned op = (insn >> 10) & 3u;
+    const uint64_t a = read_reg(rn), b = read_reg(rm);
+    uint64_t res = a;
+    if (sf) {
+      switch (op) {
+        case 0: res = static_cast<int64_t>(a) > static_cast<int64_t>(b) ? a : b; break;
+        case 1: res = a > b ? a : b; break;
+        case 2: res = static_cast<int64_t>(a) < static_cast<int64_t>(b) ? a : b; break;
+        case 3: res = a < b ? a : b; break;
+      }
+    } else {
+      const uint32_t a32 = static_cast<uint32_t>(a), b32 = static_cast<uint32_t>(b);
+      switch (op) {
+        case 0: res = static_cast<int32_t>(a32) > static_cast<int32_t>(b32) ? a32 : b32; break;
+        case 1: res = a32 > b32 ? a32 : b32; break;
+        case 2: res = static_cast<int32_t>(a32) < static_cast<int32_t>(b32) ? a32 : b32; break;
+        case 3: res = a32 < b32 ? a32 : b32; break;
+      }
+    }
+    write_reg(rd, res);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x7fc00000u) == 0x11c00000u) {  // SMAX/UMAX/SMIN/UMIN (imm8)
+    const unsigned opc = (insn >> 18) & 0xfu;
+    if (opc <= 3u) {
+      const uint8_t imm8 = static_cast<uint8_t>((insn >> 10) & 0xffu);
+      const uint64_t a = read_reg(rn);
+      uint64_t res = a;
+      if (sf) {
+        const int64_t simm = static_cast<int8_t>(imm8);
+        const uint64_t uimm = imm8;
+        switch (opc) {
+          case 0: res = static_cast<int64_t>(a) > simm ? a : static_cast<uint64_t>(simm); break;
+          case 1: res = a > uimm ? a : uimm; break;
+          case 2: res = static_cast<int64_t>(a) < simm ? a : static_cast<uint64_t>(simm); break;
+          case 3: res = a < uimm ? a : uimm; break;
+        }
+      } else {
+        const uint32_t a32 = static_cast<uint32_t>(a);
+        const int32_t simm = static_cast<int8_t>(imm8);
+        const uint32_t uimm = imm8;
+        switch (opc) {
+          case 0: res = static_cast<int32_t>(a32) > simm ? a32 : static_cast<uint32_t>(simm); break;
+          case 1: res = a32 > uimm ? a32 : uimm; break;
+          case 2: res = static_cast<int32_t>(a32) < simm ? a32 : static_cast<uint32_t>(simm); break;
+          case 3: res = a32 < uimm ? a32 : uimm; break;
+        }
+      }
+      write_reg(rd, res);
+      m.pc += 4;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Fallback for FEAT_MTE / Apple TPRO memory-tagging instructions when memory tagging is off.
+bool mte_tpro(mcontext_t& m, uint32_t insn) {
+  if ((insn & 0xffff0000u) == 0xd5900000u || (insn & 0xffff0000u) == 0xd5940000u) {
+    m.pc += 4;  // TCHANGEF / TCHANGEB
+    return true;
+  }
+  if ((insn & 0xffe0fc00u) == 0x9ac01000u) {  // IRG Xd|SP, Xn|SP, Xm
+    const unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
+    const uint64_t v = rn == 31 ? m.sp : m.regs[rn];
+    if (rd == 31) m.sp = v;
+    else m.regs[rd] = v;
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffe00c00u) == 0xd9600000u) {  // LDG Xt, [Xn|SP, #simm9*16]
+    const unsigned rt = insn & 31u, rn = (insn >> 5) & 31u;
+    if (rt != 31) m.regs[rt] = (rn == 31 ? m.sp : m.regs[rn]) & ~(0xfull << 56);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffe00c00u) == 0xd9200000u) {  // STG Xt, [Xn|SP, #simm9*16]
+    m.pc += 4;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
+  const unsigned long hwcap2 = getauxval(AT_HWCAP2);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_pauth_lr = true;  // FEAT_PAuth_LR (Armv9.5-A) is not exposed on current Android SoCs.
+  g_cpa = true;       // FEAT_CPA (Armv9.5-A) is not exposed on current Android SoCs.
+  g_cssc = !(hwcap2 & (1ul << 34));  // HWCAP2_CSSC
+  g_mte = !(hwcap2 & (1ul << 18));   // HWCAP2_MTE
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_cssc)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "", g_cssc ? " CSSC/PAuth_LR/CPA" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -375,8 +560,14 @@ bool emulate(ucontext_t* uc) {
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
     return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 &&
+      !g_pauth_lr && !g_cpa && !g_cssc && !g_mte)
+    return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if (g_pauth_lr && pauth_lr(m, insn)) return true;
+  if (g_cpa && cpa(m, insn)) return true;
+  if (g_cssc && cssc(m, insn)) return true;
+  if (g_mte && mte_tpro(m, insn)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)

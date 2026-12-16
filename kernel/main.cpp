@@ -242,8 +242,10 @@ int main(int argc, char** argv) {
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
     // dropped when the display differs from the last boot's, recorded beside the root.
     const auto& phone = identity::get();
+    const unsigned mode_w = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const unsigned mode_h = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", mode_w, mode_h,
              identity::display_scale());
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();

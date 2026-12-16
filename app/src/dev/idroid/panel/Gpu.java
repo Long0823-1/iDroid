@@ -155,7 +155,7 @@ final class Gpu {
                 // On 6-12 GB phones, reserving 1024 MiB of pinned surface RAM pushes Android's
                 // lmkd into critical pressure and stalls Qualcomm kgsl page allocations in direct
                 // reclaim. Cap surface RAM to 512 MiB unless overridden in gpu-host.args.
-                if (device == Device.PHONE && !flags.contains("--surface-ram")) {
+                if ((device == Device.PHONE || device == Device.IPHONE_DUO) && !flags.contains("--surface-ram")) {
                     ActivityManager am = c.getSystemService(ActivityManager.class);
                     if (am != null) {
                         ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
@@ -170,6 +170,9 @@ final class Gpu {
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
+                    Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.IPHONE_DUO) {
+                    int[] geom = Device.duoPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (display != null) {
                     Collections.addAll(cmd, "--mode", display.mode());

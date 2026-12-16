@@ -53,11 +53,12 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+char g_cache_name[64] = "dyld_shared_cache_arm64e";
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_name);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -217,7 +218,7 @@ void make_dynamic_region(const char* guest_dir) {
 // file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
-void restore_metal_compositor() {
+bool restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
   static const Word kWords[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
@@ -227,8 +228,7 @@ void restore_metal_compositor() {
   for (const Word& w : kWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
-      logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
-      return;
+      return false;
     }
   }
   for (const Word& w : kWords)
@@ -248,6 +248,7 @@ void restore_metal_compositor() {
     if (!vm::write_code(kBypassDeepFbCheck, &kBranchToDeepFb, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)kBypassDeepFbCheck, strerror(errno));
   }
+  return true;
 }
 
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
@@ -627,9 +628,14 @@ const char* shared_cache_dir() {
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    for (const char* name : {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"}) {
+      char guest[path::kMax], host[path::kMax];
+      snprintf(guest, sizeof guest, "%s/%s", d, name);
+      if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) {
+        snprintf(g_cache_name, sizeof g_cache_name, "%s", name);
+        return found = d;
+      }
+    }
   }
   return found = kDirs[0];
 }
@@ -648,11 +654,20 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  snprintf(g_cache_name, sizeof g_cache_name, "dyld_shared_cache_arm64e");
+  snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_name);
+  if (access(main_path, R_OK) != 0) {
+    char alt[path::kMax];
+    snprintf(alt, sizeof alt, "%s/dyld_shared_cache_arm64e_x1", host);
+    if (access(alt, R_OK) == 0) {
+      snprintf(g_cache_name, sizeof g_cache_name, "dyld_shared_cache_arm64e_x1");
+      snprintf(main_path, sizeof main_path, "%s", alt);
+    }
+  }
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_name) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
@@ -661,10 +676,14 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
-    if (identity::ios()) restore_metal_compositor();
-    else if (!identity::mac())
-      apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+    // looks before it writes). Other caches with a list of their own (watchOS, iPhone Duo
+    // arm64e_x1) keep their pre-patch words in idroid-restore / idroid-restore-apps.
+    const char* restore_file = gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore";
+    if (identity::ios()) {
+      if (!restore_metal_compositor()) apply_cache_words(host, restore_file);
+    } else if (!identity::mac()) {
+      apply_cache_words(host, restore_file);
+    }
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.
   if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
@@ -811,7 +830,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (be32(arch.data()) != 0x0100000C) continue;
         uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
         uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        const uint32_t sub = be32(arch.data() + 4) & 0x00ffffffu;
+        bool arm64e = (sub == 2 || sub == 12);
         if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;

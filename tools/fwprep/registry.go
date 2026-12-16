@@ -253,6 +253,17 @@ var watchAdded = map[string][]kv{
 	"chosen": {{"display-scale", vData(u32(2))}},
 }
 
+// iPhone Duo (V68AP, T8160 / A20 Pro, @3x): chip-id, board-id and model fills.
+var duoFills = map[string][]byte{
+	"serial-number":           []byte("F2LV6800V68A\x00"),
+	"mlb-serial-number":       []byte("C07V68000000000AB\x00"),
+	"region-info":             []byte("LL/A\x00"),
+	"model-number":            []byte("MY8X3\x00"),
+	"regulatory-model-number": []byte("A3295\x00"),
+	"chip-id":                 u32(0x8160),
+	"board-id":                u32(0x0E),
+}
+
 // iPad Pro M2 (T8112, @2x 264 ppi): M2 chip-id and iPad Pro model fills.
 var ipadProM2Fills = map[string][]byte{
 	"serial-number":           []byte("DMQJ6200J620\x00"),
@@ -391,8 +402,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	modelStr := cstr(m)
 	watch := strings.HasPrefix(modelStr, "Watch")
 	ipad := strings.HasPrefix(modelStr, "iPad")
+	duo := modelStr == "iPhone19,4"
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
+	} else if duo {
+		deviceFills, deviceAdded = duoFills, phoneAdded
 	} else if ipad {
 		switch modelStr {
 		case "iPad14,3", "iPad14,4", "iPad14,5", "iPad14,6":
@@ -492,6 +506,10 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		}))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
+		if duo {
+			// Hinge angle sensor service for foldable posture updates (kIOHIDEventTypeHingeAngle).
+			services = append(services, hidService(id, "hinge", "Hinge Angle", 0x20, 0x86, nil))
+		}
 	}
 
 	services = append(services, batteryService(id))
@@ -547,6 +565,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			disp0.props.del("display-timing-info")
 		}
 		for _, ext := range []string{"dispext0", "dcpext", "dcpext-expert", "dart-dcpext", "dart-dispext0", "dp-audio1"} {
+			drop(tree, ext)
+		}
+	}
+	if duo {
+		// Drop external DisplayPort pipes that have no IOMobileFramebufferShim attached.
+		for _, ext := range []string{"dispext0", "dcpext0", "dcpext0-expert", "dart-dcpext0", "dart-dispext0",
+			"dart-dispext0-isoc", "admac-dispext0", "admac-dispext0-ced-ssw"} {
 			drop(tree, ext)
 		}
 	}
@@ -870,6 +895,9 @@ const macRegistryVersion = "mac-5\n"
 // And of an iPad's tree.
 const padRegistryVersion = "4\n"
 
+// And of an iPhone Duo's tree.
+const duoRegistryVersion = "duo-1\n"
+
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
@@ -878,6 +906,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if cstr(m) == "iPhone19,4" {
+		return duoRegistryVersion
 	}
 	return registryVersion
 }

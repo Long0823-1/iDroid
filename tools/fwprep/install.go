@@ -62,6 +62,8 @@ var firmwares = map[string]firmwareSet{
 	"iPad14,4": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j618ap.im4p", 50849},
 	"iPad14,5": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j620ap.im4p", 52195},
 	"iPad14,6": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j621ap.im4p", 53094},
+	// iPhone Duo (V68AP, A20 Pro): iOS 27.2.1 (24B91034).
+	"iPhone19,4": {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "", 0, "DeviceTree.v68ap.im4p", 74522},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the

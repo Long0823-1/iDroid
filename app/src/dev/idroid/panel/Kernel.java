@@ -161,6 +161,11 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
+        } else if (device == Device.IPHONE_DUO) {
+            if (!extra.contains("--panel")) {
+                cmd.add("--panel");
+                cmd.add(Device.duoPanelSpec(c));
+            }
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
             macPanelSpec = MacDesktop.panelSpec(geom);
@@ -641,6 +646,28 @@ final class Kernel {
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
+    }
+
+    /**
+     * Toggles iPhone Duo between its folded cover display (1398x2034) and unfolded inner display
+     * (1878x2670): sends a live hinge event, persists the new posture, updates the ongoing
+     * notification, and restarts the guest display stack into the new panel geometry.
+     */
+    static void toggleDuoFold(Context c) {
+        Context app = c.getApplicationContext();
+        if (Device.current(app) != Device.IPHONE_DUO) return;
+        boolean folded = !Device.duoFolded(app);
+        Device.setDuoFolded(app, folded);
+        PanelLink.sendFoldIfConnected(folded);
+        BackgroundService.refresh(app);
+        RunningNotification.show(app);
+        final int msgRes = folded ? R.string.duo_switching_folded : R.string.duo_switching_unfolded;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                android.widget.Toast.makeText(app, msgRes, android.widget.Toast.LENGTH_SHORT).show());
+        restart(app);
+        EndListener l = onEnd;
+        if (l != null) l.onEnd(true);
+        else boot(app);
     }
 
     /** Whether `value` is a valid non-empty ASCII alphanumeric serial number. */

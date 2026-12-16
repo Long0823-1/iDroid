@@ -29,6 +29,8 @@ var panels = map[string][3]int{
 	// iPad Pro (M2)
 	"iPad14,3": {1668, 2388, 264}, "iPad14,4": {1668, 2388, 264}, // iPad Pro 11-inch (M2)
 	"iPad14,5": {2048, 2732, 264}, "iPad14,6": {2048, 2732, 264}, // iPad Pro 12.9-inch (M2)
+	// iPhone Duo (inner unfolded panel default: 7.6" 1878x2670 @ 3x; cover is 1398x2034 @ 3x)
+	"iPhone19,4": {1878, 2670, 430},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
@@ -52,6 +54,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 		lines = append(lines, "hostname=Mac")
 	} else if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
+	} else if strings.HasPrefix(model, "iPhone") {
+		lines = append(lines, "hostname=iPhone")
 	}
 	var sv struct {
 		ProductVersion      string

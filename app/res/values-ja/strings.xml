@@ -346,6 +346,12 @@
     <string name="running_notification_stop">停止</string>
     <string name="running_notification_respring">リスプリング</string>
     <string name="running_notification_screenshot">スクショ</string>
+    <string name="running_notification_fold">折りたたむ</string>
+    <string name="running_notification_unfold">展開する</string>
+    <string name="running_duo_folded">折りたたみ中 (5.4" カバー画面)</string>
+    <string name="running_duo_unfolded">展開中 (7.6" メイン画面)</string>
+    <string name="duo_switching_folded">カバー画面 (5.4") に切り替えています…</string>
+    <string name="duo_switching_unfolded">メイン画面 (7.6") に切り替えています…</string>
     <string name="screenshot_channel">スクリーンショット</string>
     <string name="screenshot_saved_title">スクリーンショットを保存しました</string>
     <string name="screenshot_saved_body">Pictures/iDroid に保存 (%1$d × %2$d)</string>

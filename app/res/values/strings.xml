@@ -339,6 +339,12 @@
     <string name="running_notification_stop">Stop</string>
     <string name="running_notification_respring">Respring</string>
     <string name="running_notification_screenshot">Screenshot</string>
+    <string name="running_notification_fold">Fold</string>
+    <string name="running_notification_unfold">Unfold</string>
+    <string name="running_duo_folded">Folded (5.4" cover display)</string>
+    <string name="running_duo_unfolded">Unfolded (7.6" main display)</string>
+    <string name="duo_switching_folded">Switching to folded cover display (5.4")…</string>
+    <string name="duo_switching_unfolded">Switching to unfolded main display (7.6")…</string>
     <string name="screenshot_channel">Screenshots</string>
     <string name="screenshot_saved_title">Screenshot saved</string>
     <string name="screenshot_saved_body">Saved to Pictures/iDroid (%1$d × %2$d)</string>

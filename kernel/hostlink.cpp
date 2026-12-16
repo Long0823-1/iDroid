@@ -79,6 +79,7 @@ constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
 constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 constexpr uint32_t kHardwareKeyboardMagic = 0x424b4449;  // 'IDKB'
+constexpr uint32_t kFoldMagic = 0x44464449;              // 'IDFD'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -219,6 +220,11 @@ void* touch_main(void* arg) {
     } else if (magic == kHardwareKeyboardMagic) {
       in.kind = Input::kHardwareKeyboard;
       in.a = w[0] != 0 ? 1u : 0u;
+    } else if (magic == kFoldMagic) {
+      in.kind = Input::kFold;
+      in.a = w[0] != 0 ? 1u : 0u;
+      memcpy(&in.x, &w[1], 4);
+      in.b = w[2];
     } else {
       break;
     }

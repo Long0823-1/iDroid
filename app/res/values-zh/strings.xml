@@ -368,6 +368,12 @@
     <string name="running_notification_stop">停止</string>
     <string name="running_notification_respring">注销桌面</string>
     <string name="running_notification_screenshot">截屏</string>
+    <string name="running_notification_fold">折叠</string>
+    <string name="running_notification_unfold">展开</string>
+    <string name="running_duo_folded">已折叠 (5.4" 外屏)</string>
+    <string name="running_duo_unfolded">已展开 (7.6" 主屏)</string>
+    <string name="duo_switching_folded">正在切换到外屏 (5.4")…</string>
+    <string name="duo_switching_unfolded">正在切换到主屏 (7.6")…</string>
     <string name="screenshot_channel">截屏通知</string>
     <string name="screenshot_saved_title">已保存截屏</string>
     <string name="screenshot_saved_body">已保存到 Pictures/iDroid (%1$d × %2$d)</string>

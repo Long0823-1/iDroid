@@ -42,14 +42,22 @@ public final class BackgroundService extends Service {
         if (s != null) s.stopSelf();
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        running = this;
+    /** Updates the foreground notification text and actions (e.g. after toggling iPhone Duo fold). */
+    static void refresh(Context c) {
+        BackgroundService s = running;
+        if (s == null) return;
+        NotificationManager nm = s.getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIFICATION, s.buildNotification());
+    }
+
+    private Notification buildNotification() {
         Device device = Device.current(this);
         CharSequence title = device.words(getString(R.string.running_title));
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
-                NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
+        boolean duo = device.duo();
+        boolean folded = duo && Device.duoFolded(this);
+        CharSequence text = duo
+                ? getString(folded ? R.string.running_duo_folded : R.string.running_duo_unfolded)
+                : getString(R.string.running_text);
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
@@ -62,14 +70,24 @@ public final class BackgroundService extends Service {
         Notification.Builder nb = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
-                .setContentText(getString(R.string.running_text))
+                .setContentText(text)
                 .setContentIntent(open)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
-                        getString(R.string.running_notification_screenshot),
-                        screenshot).build());
-        if (device.ios()) {
+                .setOnlyAlertOnce(true);
+        if (duo) {
+            PendingIntent toggleFold = PendingIntent.getBroadcast(this, 4,
+                    new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_TOGGLE_FOLD),
+                    PendingIntent.FLAG_IMMUTABLE);
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                    getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
+                    toggleFold).build());
+        }
+        nb.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                getString(R.string.running_notification_screenshot),
+                screenshot).build());
+        if (device.ios() && !duo) {
             PendingIntent respring = PendingIntent.getBroadcast(this, 2,
                     new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),
                     PendingIntent.FLAG_IMMUTABLE);
@@ -78,13 +96,21 @@ public final class BackgroundService extends Service {
                     getString(R.string.running_notification_respring),
                     respring).build());
         }
-        Notification n = nb
+        return nb
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                         getString(R.string.running_notification_stop),
                         stop).build())
                 .build();
-        startForeground(NOTIFICATION, n);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        running = this;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
+                NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
+        startForeground(NOTIFICATION, buildNotification());
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }

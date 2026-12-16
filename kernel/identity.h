@@ -52,6 +52,7 @@ void set_serial_override(const char* serial);
 const Smbios& smbios();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
 bool phone();
+bool duo();
 bool watch();
 bool mac();
 bool ipad();

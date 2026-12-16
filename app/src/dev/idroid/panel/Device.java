@@ -24,6 +24,18 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone Duo (V68AP, A20 Pro): foldable iPhone with a 5.4" cover display (1398x2034 @ 3x)
+     * and a 7.6" inner unfolded display (1878x2670 @ 3x), iOS 27.2.1 (24B91034).
+     */
+    IPHONE_DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.2.1", "24B91034", "duo",
+            "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+                    + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
+            13445557143L,
+            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
+            new long[] {74466L, 2415919104L, 9529458688L},
+            new long[] {16_000_000_000L, 6_400_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1878f / 2670f, 1878),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -131,12 +143,50 @@ enum Device {
      * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
+    boolean duo() {
+        return this == IPHONE_DUO;
+    }
+
     boolean ipad() {
         return this == PAD || this == IPAD_PRO_11 || this == IPAD_PRO_12_9;
     }
 
     boolean ios() {
-        return this == PHONE || ipad();
+        return this == PHONE || this == IPHONE_DUO || ipad();
+    }
+
+    static final int DUO_UNFOLDED_W = 1878, DUO_UNFOLDED_H = 2670, DUO_UNFOLDED_PPI = 430;
+    static final int DUO_FOLDED_W = 1398, DUO_FOLDED_H = 2034, DUO_FOLDED_PPI = 460;
+    private static final String PREF_DUO_FOLDED = "duoFolded";
+
+    /** Whether iPhone Duo is currently folded (cover display) rather than unfolded (inner display). */
+    static boolean duoFolded(Context c) {
+        return c.getApplicationContext()
+                .getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(PREF_DUO_FOLDED, false);
+    }
+
+    static void setDuoFolded(Context c, boolean folded) {
+        c.getApplicationContext()
+                .getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .edit().putBoolean(PREF_DUO_FOLDED, folded).commit();
+    }
+
+    /** Active iPhone Duo panel geometry {width, height, ppi} for the current fold posture. */
+    static int[] duoPanelGeometry(Context c) {
+        return duoFolded(c)
+                ? new int[] {DUO_FOLDED_W, DUO_FOLDED_H, DUO_FOLDED_PPI}
+                : new int[] {DUO_UNFOLDED_W, DUO_UNFOLDED_H, DUO_UNFOLDED_PPI};
+    }
+
+    static String duoPanelSpec(Context c) {
+        int[] g = duoPanelGeometry(c);
+        return g[0] + "x" + g[1] + "@" + g[2];
+    }
+
+    static float duoAspect(Context c) {
+        int[] g = duoPanelGeometry(c);
+        return (float) g[0] / (float) g[1];
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -157,7 +207,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, IPAD_PRO_11, IPAD_PRO_12_9, MAC, WATCH};
+        return new Device[] {PHONE, IPHONE_DUO, PAD, IPAD_PRO_11, IPAD_PRO_12_9, MAC, WATCH};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

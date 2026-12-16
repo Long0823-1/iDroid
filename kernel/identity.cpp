@@ -88,7 +88,13 @@ void generate_smbios(Smbios& s) {
   const char* board_suffix = "0D27";
   const char* model_num = "MPUX3";
   const char* reg_model = "A2649";
-  if (strcmp(id.machine, "iPad14,5") == 0 || strcmp(id.machine, "iPad14,6") == 0) {
+  if (strcmp(id.machine, "iPhone19,4") == 0) {
+    plant = "F2L";
+    model_suffix = "V68A";
+    board_suffix = "V68A";
+    model_num = "MY8X3";
+    reg_model = "A3295";
+  } else if (strcmp(id.machine, "iPad14,5") == 0 || strcmp(id.machine, "iPad14,6") == 0) {
     plant = "DMQ";
     model_suffix = "J620";
     board_suffix = "J620";
@@ -322,6 +328,7 @@ bool configure_display(const char* spec) {
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
+bool duo() { return strcmp(get().machine, "iPhone19,4") == 0; }
 bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
 bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
 

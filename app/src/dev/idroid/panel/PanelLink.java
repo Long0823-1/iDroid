@@ -34,6 +34,7 @@ final class PanelLink {
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
     private static final int HW_KEYBOARD = 0x424B4449;    // 'IDKB'
+    private static final int FOLD = 0x44464449;           // 'IDFD'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, MOVE_BATCH = 4;
     static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2,
@@ -81,6 +82,7 @@ final class PanelLink {
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private volatile boolean hwKeyboard;     // whether an external hardware keyboard is attached
     private volatile boolean hwKeyboardSet;
+    private static volatile PanelLink active;
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -122,6 +124,7 @@ final class PanelLink {
         MotionSensors ms;
         synchronized (this) {
             running = false;
+            if (active == this) active = null;
             s = socket;
             r = reader;
             w = writer;
@@ -253,6 +256,16 @@ final class PanelLink {
         send(packet(HW_KEYBOARD).putInt(hwKeyboard ? 1 : 0).putInt(0).putInt(0).putInt(0));
     }
 
+    /** Sends foldable hinge state ('IDFD') to iPhone Duo guest HID service. */
+    void fold(boolean folded) {
+        send(packet(FOLD).putInt(folded ? 1 : 0).putFloat(folded ? 0f : 180f).putInt(0).putInt(0));
+    }
+
+    static void sendFoldIfConnected(boolean folded) {
+        PanelLink link = active;
+        if (link != null) link.fold(folded);
+    }
+
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
         wheel(turn, 0f);
@@ -330,6 +343,7 @@ final class PanelLink {
             try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
+                    active = this;
                     synchronized (queueLock) {
                         outbox.reset();
                         firstTouch = true;
@@ -341,6 +355,7 @@ final class PanelLink {
                 send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 if (hwKeyboardSet) sendHardwareKeyboard();
+                if (Device.current(context).duo()) fold(Device.duoFolded(context));
                 sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;

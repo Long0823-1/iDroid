@@ -53,6 +53,23 @@ constexpr Case kPauth[] = {
     {"ret", 0xd65f03c0u, 0u},
 };
 
+constexpr Case kPauthLr[] = {
+    {"pacibsppc", 0xdac1a7feu, 0xd503201fu},
+    {"paciasppc", 0xdac1a3feu, 0xd503201fu},
+    {"autibsppc #-0xc8", 0xf3a0065fu, 0xd503201fu},
+    {"autiasppc #-0x10", 0xf380009fu, 0xd503201fu},
+    {"retabsppc #-0x58", 0x552002dfu, 0xd65f03c0u},
+    {"retaasppc #-0x20", 0x5500011fu, 0xd65f03c0u},
+    {"ret", 0xd65f03c0u, 0u},
+};
+
+constexpr Case kCpa[] = {
+    {"addpt x9, x8, x11, lsl #2 -> add uxtx", 0x9a0b2909u, 0x8b2b6909u},
+    {"subpt x3, x3, x4 -> sub uxtx", 0xda042063u, 0xcb246063u},
+    {"maddpt x0, x1, x2, x3 -> madd", 0x9b620c20u, 0x9b020c20u},
+    {"msubpt x0, x1, x2, x3 -> msub", 0x9b628c20u, 0x9b028c20u},
+};
+
 constexpr Case kRcpc[] = {
     {"ldapr x0, [x1] -> ldar", 0xf8bfc020u, 0xc8dffc20u},
     {"ldapr w2, [x3] -> ldar", 0xb8bfc062u, 0x88dffc62u},
@@ -187,6 +204,10 @@ void test_ranges() {
 
 int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
+  test_cases("without PAuth_LR", kPauthLr,
+             {.address_pac = false, .rcpc = false, .cntpct = false, .pauth_lr = true, .cpa = false});
+  test_cases("without CPA", kCpa,
+             {.address_pac = false, .rcpc = false, .cntpct = false, .pauth_lr = false, .cpa = true});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
   test_sections();

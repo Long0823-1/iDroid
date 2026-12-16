@@ -365,7 +365,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 setFocusableInTouchMode(true);
             }
             naturalScroll = true;
-            defaultAspect = device.aspect;
+            defaultAspect = device.duo() ? Device.duoAspect(context) : device.aspect;
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();

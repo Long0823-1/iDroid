@@ -51,18 +51,34 @@ final class RunningNotification {
                 new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_SCREENSHOT),
                 PendingIntent.FLAG_IMMUTABLE);
 
+        Device device = Device.current(app);
+        boolean duo = device.duo();
+        boolean folded = duo && Device.duoFolded(app);
+        CharSequence body = duo
+                ? app.getString(folded ? R.string.running_duo_folded : R.string.running_duo_unfolded)
+                : app.getString(R.string.running_notification_text);
         Notification.Builder nb = new Notification.Builder(app, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle("iDroid")
-                .setContentText(app.getString(R.string.running_notification_text))
+                .setContentText(body)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setContentIntent(open)
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
-                        app.getString(R.string.running_notification_screenshot),
-                        screenshot).build());
-        if (Device.current(app).ios()) {
+                .setContentIntent(open);
+        if (duo) {
+            PendingIntent toggleFold = PendingIntent.getBroadcast(
+                    app, 4,
+                    new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_TOGGLE_FOLD),
+                    PendingIntent.FLAG_IMMUTABLE);
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
+                    app.getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
+                    toggleFold).build());
+        }
+        nb.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
+                app.getString(R.string.running_notification_screenshot),
+                screenshot).build());
+        if (device.ios() && !duo) {
             PendingIntent respring = PendingIntent.getBroadcast(
                     app, 2,
                     new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),

@@ -1701,13 +1701,32 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();
       return true;
-    case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority:
+    case B_getpriority: {
+      if (a[0] == 6 /*PRIO_DARWIN_ROLE*/) {
+        int32_t pid = a[1] ? static_cast<int32_t>(a[1]) : proc::self_pid();
+        bool found = false;
+        int32_t role = proc::darwin_role_of_pid(pid, &found);
+        *out = found ? Sys::ok(static_cast<uint64_t>(role)) : Sys::fail(d::ESRCH_);
+        return true;
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setpriority: {
       // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
-      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
-      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      // as the host's niceness (threads.h).
+      // (PRIO_DARWIN_ROLE, pid, role): runningboardd sets app foreground/background task role.
+      if (a[0] == 3 && a[1] == 0) {
+        threads::qos_nice_background(a[2] & 0x1000);
+      } else if (a[0] == 6 /*PRIO_DARWIN_ROLE*/) {
+        int32_t pid = a[1] ? static_cast<int32_t>(a[1]) : proc::self_pid();
+        int err = proc::set_darwin_role_of_pid(pid, static_cast<int32_t>(a[2]));
+        *out = err ? Sys::fail(err) : Sys::ok();
+        return true;
+      }
       *out = Sys::ok();
       return true;
+    }
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));

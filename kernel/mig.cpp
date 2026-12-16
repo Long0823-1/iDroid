@@ -628,7 +628,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   };
   if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
        rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse &&
-       rq.id != gen::MIG_mach_vm_deferred_reclamation_buffer_query) ||
+       rq.id != gen::MIG_mach_vm_deferred_reclamation_buffer_query &&
+       rq.id != gen::MIG_task_policy_get) ||
       (kind == Kobj::kProcessorSet && rq.id != gen::MIG_processor_set_statistics)) {
     n = r.simple(MIG_BAD_ID);
     return 0;
@@ -1441,13 +1442,88 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
+    case gen::MIG_task_policy_set: {
+      // (flavor, policy_infoCnt, policy_info[...]) -> RetCode.
+      // Track TASK_CATEGORY_POLICY (1) so task_policy_get and getpriority(PRIO_DARWIN_ROLE)
+      // reflect the task's foreground/background role set by runningboardd or the app.
+      if (kind == Kobj::kTask && rq.data_size >= 8) {
+        uint32_t flavor = arg<uint32_t>(rq, 0);
+        uint32_t cnt = arg<uint32_t>(rq, 4);
+        if (flavor == 1 /*TASK_CATEGORY_POLICY*/) {
+          if (cnt < 1 || rq.data_size < 12) {
+            n = r.simple(KERN_INVALID_ARGUMENT);
+            return 0;
+          }
+          int32_t role = arg<int32_t>(rq, 8);
+          bool valid = (role >= 1 && role <= 4) || (role >= 6 && role <= 9);
+          if (!valid) {
+            n = r.simple(KERN_INVALID_ARGUMENT);
+            return 0;
+          }
+          int target_task = resolve_task();
+          if (target_task < 0 || !proc::set_task_role_of_task(target_task, role)) {
+            n = r.simple(KERN_INVALID_ARGUMENT);
+            return 0;
+          }
+        }
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
+    case gen::MIG_task_policy_get: {
+      // (flavor, count, get_default) -> policy_info[count], get_default.
+      int target_task = resolve_task();
+      if (target_task < 0 || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0);
+      uint32_t want = arg<uint32_t>(rq, 4);
+      uint32_t get_default = arg<uint32_t>(rq, 8);
+      if (want > 16) want = 16;  // TASK_POLICY_INFO_MAX
+      uint32_t info[16] = {};
+      uint32_t cnt = 0;
+      switch (flavor) {
+        case 1:  // TASK_CATEGORY_POLICY: { task_role_t role; }
+          cnt = 1;
+          info[0] = get_default ? 0u : static_cast<uint32_t>(proc::task_role_of_task(target_task));
+          get_default = 0;
+          break;
+        case 3:  // TASK_SUPPRESSION_POLICY
+          cnt = 16;
+          get_default = 1;
+          break;
+        case 4:  // TASK_POLICY_STATE
+          cnt = 4;
+          get_default = 0;
+          break;
+        case 7:   // TASK_LATENCY_QOS_POLICY
+        case 8:   // TASK_THROUGHPUT_QOS_POLICY
+        case 9:   // TASK_BASE_QOS_POLICY
+        case 10:  // TASK_OVERRIDE_QOS_POLICY
+          cnt = 1;
+          get_default = 0;
+          break;
+        default:
+          cnt = 0;
+          break;
+      }
+      if (!cnt || want < cnt) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[18] = {cnt};
+      memcpy(reply + 1, info, 4 * cnt);
+      reply[1 + cnt] = get_default;
+      n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_policy:
     case gen::MIG_mach_port_set_attributes:

@@ -107,6 +107,8 @@ int task_suspend_resume(int, bool) { return 0; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
+int32_t task_role_of_task(int) { return 0; }
+bool set_task_role_of_task(int, int32_t) { return true; }
 }  // namespace proc
 
 namespace memobj {

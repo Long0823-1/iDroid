@@ -149,6 +149,12 @@ struct NetSnapshot {
 };
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
+// Darwin task role (TASK_CATEGORY_POLICY / PRIO_DARWIN_ROLE / posix_spawn psa_darwin_role).
+int32_t task_role_of_task(int task);
+bool set_task_role_of_task(int task, int32_t role);
+int32_t darwin_role_of_pid(int32_t pid, bool* found = nullptr);
+// Returns 0 on success, or a Darwin errno (ESRCH / EINVAL).
+int set_darwin_role_of_pid(int32_t pid, int32_t darwin_role);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {

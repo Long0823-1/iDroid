@@ -175,8 +175,13 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
-        if (Build.VERSION.SDK_INT >= 34)
-            button(row(box), R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+        if (Build.VERSION.SDK_INT >= 34 || activity.hasPhysicalKeyboard()) {
+            LinearLayout extras = row(box);
+            if (Build.VERSION.SDK_INT >= 34)
+                button(extras, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+            if (activity.hasPhysicalKeyboard())
+                button(extras, R.drawable.nav_keyboard, R.string.nav_keyboard_toggle, activity::toggleSoftwareKeyboard);
+        }
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));

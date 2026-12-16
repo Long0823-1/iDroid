@@ -1210,6 +1210,18 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
         bodyDevReplaced = replaceDeviceIDInPlist(root, origDev, devID);
         if (bodyDevReplaced > 0) modified = YES;
       }
+      if ([host containsString:@"setup.icloud.com"] && devID.length) {
+        NSMutableDictionary *uinfo =
+            [root[@"userInfo"] isKindOfClass:[NSMutableDictionary class]] ? root[@"userInfo"] : nil;
+        if (uinfo && [uinfo[@"client-id"] isKindOfClass:[NSString class]]) {
+          NSString *cid = (NSString *)uinfo[@"client-id"];
+          if ([cid caseInsensitiveCompare:devID] != NSOrderedSame) {
+            uinfo[@"client-id"] = devID;
+            bodyDevReplaced++;
+            modified = YES;
+          }
+        }
+      }
       if (modified) {
         NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
                                                                      format:fmt
@@ -1248,13 +1260,16 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
               NSString *rhs = [s substringFromIndex:col.location + 1];
               BOOL lhsNumeric = lhs.length > 0 &&
                   [lhs rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+              BOOL lhsHasAt = [lhs containsString:@"@"];
+              BOOL rhsStartsPET = [rhs hasPrefix:@"PET-"] || [rhs hasPrefix:@"pet-"];
+              BOOL rhsStartsAQ = [rhs hasPrefix:@"AQ"];
               BOOL rhsHasDash = [rhs containsString:@"-"];
               BOOL rhsHasColon = [rhs containsString:@":"];
               BOOL rhsHasEq = [rhs containsString:@"="];
-              authScheme = [NSString stringWithFormat:@"Basic(lhsLen=%lu,num=%d,rhsLen=%lu,dash=%d,col=%d,eq=%d)",
-                                                      (unsigned long)lhs.length, (int)lhsNumeric,
-                                                      (unsigned long)rhs.length, (int)rhsHasDash,
-                                                      (int)rhsHasColon, (int)rhsHasEq];
+              authScheme = [NSString stringWithFormat:@"Basic(lhsLen=%lu,num=%d,at=%d,rhsLen=%lu,pet=%d,aq=%d,dash=%d,col=%d,eq=%d)",
+                                                      (unsigned long)lhs.length, (int)lhsNumeric, (int)lhsHasAt,
+                                                      (unsigned long)rhs.length, (int)rhsStartsPET, (int)rhsStartsAQ,
+                                                      (int)rhsHasDash, (int)rhsHasColon, (int)rhsHasEq];
             }
           }
         }
@@ -1431,6 +1446,75 @@ static void hooked_dynDelegateData(
   if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, data);
 }
 
+static BOOL gRanGetPhoto401Probe = NO;
+
+static void runGetPhoto401Probe(NSURLRequest *origReq) {
+  if (!origReq || !origReq.URL) return;
+  [gRespLock lock];
+  BOOL already = gRanGetPhoto401Probe;
+  gRanGetPhoto401Probe = YES;
+  [gRespLock unlock];
+  if (already) return;
+
+  NSURLRequest *baseCopy = [origReq copy];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    @autoreleasepool {
+      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      cfg.timeoutIntervalForRequest = 10.0;
+      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+      NSDictionary<NSString *, NSString *> *fresh = loadFreshLiveHeaders(YES, YES);
+
+      NSArray<NSString *> *variants = @[ @"noMD", @"noIMD", @"freshOTP", @"noADSID", @"iosCI" ];
+      for (NSString *v in variants) {
+        NSMutableURLRequest *r = [baseCopy mutableCopy];
+        if ([v isEqualToString:@"noMD"]) {
+          [r setValue:nil forHTTPHeaderField:@"X-Apple-MD"];
+          [r setValue:nil forHTTPHeaderField:@"X-Apple-MD-M"];
+        } else if ([v isEqualToString:@"noIMD"]) {
+          [r setValue:nil forHTTPHeaderField:@"X-Apple-I-MD"];
+          [r setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-M"];
+        } else if ([v isEqualToString:@"freshOTP"]) {
+          if (fresh[@"X-Apple-I-MD"].length && fresh[@"X-Apple-I-MD-M"].length) {
+            [r setValue:fresh[@"X-Apple-I-MD"] forHTTPHeaderField:@"X-Apple-I-MD"];
+            [r setValue:fresh[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-I-MD-M"];
+            [r setValue:fresh[@"X-Apple-I-MD"] forHTTPHeaderField:@"X-Apple-MD"];
+            [r setValue:fresh[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-MD-M"];
+            [r setValue:iso8601NowUTC() forHTTPHeaderField:@"X-Apple-I-Client-Time"];
+          }
+        } else if ([v isEqualToString:@"noADSID"]) {
+          [r setValue:nil forHTTPHeaderField:@"X-Apple-ADSID"];
+        } else if ([v isEqualToString:@"iosCI"]) {
+          [r setValue:@"<iPad14,5> <iPhone OS;27.2.1;24B156> <com.apple.AppleAccount/1.0 (com.apple.Preferences/2027.1.9.100)>"
+              forHTTPHeaderField:@"X-MMe-Client-Info"];
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSInteger psc = 0;
+        __block NSString *reason = @"-";
+        __block NSUInteger blen = 0;
+        void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *err) {
+          (void)err;
+          blen = d.length;
+          if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+            psc = hr.statusCode;
+            NSString *rc = headerValueCI(hr.allHeaderFields, @"x-apple-reason-code");
+            if (rc.length) reason = rc;
+          }
+          dispatch_semaphore_signal(sem);
+        };
+        NSURLSessionDataTask *t = gOrigDataTaskWithReqComp
+                                      ? ((id (*)(id, SEL, id, id))gOrigDataTaskWithReqComp)(
+                                            sess, @selector(dataTaskWithRequest:completionHandler:), r, cb)
+                                      : [sess dataTaskWithRequest:r completionHandler:cb];
+        [t resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC));
+        alog(@"getPhoto 401 probe[%@] sc=%ld len=%lu rc=%@", v, (long)psc, (unsigned long)blen, reason);
+      }
+      [sess finishTasksAndInvalidate];
+    }
+  });
+}
+
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
   if (task) {
@@ -1456,6 +1540,9 @@ static void hooked_dynDelegateComplete(
         logRedactedErrorHeaders(u, (NSHTTPURLResponse *)task.response);
       }
       logRedactedGSAResponse(u, sc, body, error);
+      if (sc == 401 && [u containsString:@"/setup/account/getPhoto"]) {
+        runGetPhoto401Probe(task.currentRequest ?: task.originalRequest);
+      }
     }
   }
   NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];

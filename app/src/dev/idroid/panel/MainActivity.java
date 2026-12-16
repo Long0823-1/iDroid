@@ -95,6 +95,8 @@ public final class MainActivity extends Activity {
     private android.hardware.input.InputManager inputManager;
     private boolean lastHwKeyboardAttached;
     private boolean lastHwKeyboardInitialized;
+    private Boolean hwKeyboardOverride;  // null = auto; false = force on-screen keyboard; true = hardware
+    private android.widget.ImageButton iosKbToggle;
     private final android.hardware.input.InputManager.InputDeviceListener inputDeviceListener =
             new android.hardware.input.InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int deviceId) {
@@ -288,6 +290,15 @@ public final class MainActivity extends Activity {
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
         overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
         root.addView(performance, overlayParams);
+        if (!mac && !watch) {
+            iosKbToggle = createIosKeyboardToggleButton();
+            android.widget.FrameLayout.LayoutParams kbLp = new android.widget.FrameLayout.LayoutParams(
+                    dp(40), dp(40));
+            kbLp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.END;
+            kbLp.setMargins(0, 0, dp(16), dp(24));
+            root.addView(iosKbToggle, kbLp);
+            updateIosKeyboardToggleButton(getResources().getConfiguration());
+        }
         setContentView(root);
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -529,9 +540,75 @@ public final class MainActivity extends Activity {
         return c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SCREEN_BORDER, true);
     }
 
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private android.widget.ImageButton createIosKeyboardToggleButton() {
+        android.widget.ImageButton b = new android.widget.ImageButton(this);
+        b.setContentDescription(getString(R.string.nav_keyboard_toggle));
+        if (Build.VERSION.SDK_INT >= 26) {
+            b.setTooltipText(getString(R.string.nav_keyboard_toggle));
+        }
+        b.setImageResource(R.drawable.nav_keyboard);
+        b.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        b.setPadding(dp(8), dp(8), dp(8), dp(8));
+        b.setFocusable(false);
+        b.setFocusableInTouchMode(false);
+        b.setElevation(dp(4));
+        b.setOnClickListener(v -> toggleSoftwareKeyboard());
+        b.setVisibility(View.GONE);
+        return b;
+    }
+
+    private android.graphics.drawable.GradientDrawable kbToggleBackground(boolean softwareMode) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        g.setColor(softwareMode ? 0xd80a84ff : 0x9920242c);
+        g.setStroke(dp(1), softwareMode ? 0xb0ffffff : 0x55ffffff);
+        return g;
+    }
+
+    private void updateIosKeyboardToggleButton(Configuration cfg) {
+        if (iosKbToggle == null) return;
+        boolean physical = !mac && !watch && Kernel.hasActiveHardwareKeyboard(cfg);
+        boolean show = physical && !isInPictureInPictureMode();
+        iosKbToggle.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            boolean softwareMode = Boolean.FALSE.equals(hwKeyboardOverride);
+            iosKbToggle.setBackground(kbToggleBackground(softwareMode));
+        }
+    }
+
+    boolean hasPhysicalKeyboard() {
+        return !mac && !watch && Kernel.hasActiveHardwareKeyboard(getResources().getConfiguration());
+    }
+
+    void toggleSoftwareKeyboard() {
+        if (watch || mac) return;
+        Configuration cfg = getResources().getConfiguration();
+        if (!Kernel.hasActiveHardwareKeyboard(cfg)) return;
+        boolean currentlySoftware = Boolean.FALSE.equals(hwKeyboardOverride);
+        hwKeyboardOverride = currentlySoftware ? Boolean.TRUE : Boolean.FALSE;
+        syncHardwareKeyboard(cfg);
+        android.widget.Toast.makeText(
+                this,
+                currentlySoftware ? R.string.nav_keyboard_hardware : R.string.nav_keyboard_software,
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean effectiveHardwareKeyboard(Configuration cfg) {
+        boolean physical = Kernel.hasActiveHardwareKeyboard(cfg);
+        if (!physical) {
+            hwKeyboardOverride = null;
+            return false;
+        }
+        return hwKeyboardOverride != null ? hwKeyboardOverride : true;
+    }
+
     private void syncHardwareKeyboard(Configuration cfg) {
         if (watch || mac || link == null) return;
-        boolean attached = Kernel.hasActiveHardwareKeyboard(cfg);
+        boolean attached = effectiveHardwareKeyboard(cfg);
         if (lastHwKeyboardInitialized && lastHwKeyboardAttached && !attached) {
             returnKey.cancel();
             iosKeyboard.releaseAll();
@@ -539,6 +616,7 @@ public final class MainActivity extends Activity {
         lastHwKeyboardInitialized = true;
         lastHwKeyboardAttached = attached;
         link.hardwareKeyboard(attached);
+        updateIosKeyboardToggleButton(cfg);
     }
 
     /**
@@ -762,6 +840,7 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
+        updateIosKeyboardToggleButton(config);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             if (bootHelp != null) bootHelp.hide();
@@ -941,10 +1020,12 @@ public final class MainActivity extends Activity {
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         if (!mac && !watch) {
-            boolean kbAttached = Kernel.hasActiveHardwareKeyboard(getResources().getConfiguration());
+            Configuration cfg = getResources().getConfiguration();
+            boolean kbAttached = effectiveHardwareKeyboard(cfg);
             lastHwKeyboardInitialized = true;
             lastHwKeyboardAttached = kbAttached;
             startLink.hardwareKeyboard(kbAttached);
+            updateIosKeyboardToggleButton(cfg);
         }
         final AudioLink startSound = new AudioLink();
         sound = startSound;

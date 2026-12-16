@@ -62,7 +62,14 @@ final class TouchpadGestures {
     interface Sink {
         void onScroll(long nanos, int phase, float dy, float dx);
         void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale);
+        default void onSecondaryTap(long nanos) {}
     }
+
+    private static final int RAW_IDLE = 0;
+    private static final int RAW_PENDING = 1;
+    private static final int RAW_SCROLL = 2;
+    private static final int RAW_PINCH = 3;
+    private static final long RAW_TAP_MAX_NS = 280_000_000L;
 
     private boolean swipeTracking;
     private boolean swipeBegan;
@@ -79,6 +86,12 @@ final class TouchpadGestures {
 
     private boolean pendingOrigin;
     private float pendingX, pendingY;
+
+    private int rawMode = RAW_IDLE;
+    private long rawDownNanos;
+    private float rawInitCx, rawInitCy;
+    private float rawInitX0, rawInitY0, rawInitX1, rawInitY1;
+    private float rawInitSpan;
 
     static boolean isMultiFingerGesture(int classification, int pointerCount) {
         return classification == CLASSIFICATION_TWO_FINGER_SWIPE
@@ -144,6 +157,10 @@ final class TouchpadGestures {
         return pinchTracking;
     }
 
+    boolean isRawTwoFingerActive() {
+        return rawMode != RAW_IDLE;
+    }
+
     void reset() {
         swipeTracking = false;
         swipeBegan = false;
@@ -154,6 +171,7 @@ final class TouchpadGestures {
         pinchCumulativeScale = 1.0f;
         ambiguousDown = false;
         pendingOrigin = false;
+        rawMode = RAW_IDLE;
     }
 
     void onPendingSwipeOrigin(float x, float y) {
@@ -352,5 +370,74 @@ final class TouchpadGestures {
         pinchCumulativeScale = 1.0f;
         ambiguousDown = false;
         pendingOrigin = false;
+    }
+
+    /**
+     * Fallback for OEM external touchpads (e.g. ColorOS / OnePlus keyboard covers) that deliver
+     * 2-finger streams with CLASSIFICATION_NONE or CLASSIFICATION_AMBIGUOUS_GESTURE instead of
+     * Android's TWO_FINGER_SWIPE / PINCH classifications.
+     */
+    void onRawTwoFingerDown(long nanos, float x0, float y0, float x1, float y1, Sink sink) {
+        if (rawMode == RAW_SCROLL) {
+            onSwipeEnd(nanos, true, sink);
+        } else if (rawMode == RAW_PINCH) {
+            onPinchEnd(nanos, true, sink);
+        }
+        rawMode = RAW_PENDING;
+        rawDownNanos = nanos;
+        rawInitX0 = x0;
+        rawInitY0 = y0;
+        rawInitX1 = x1;
+        rawInitY1 = y1;
+        rawInitCx = 0.5f * (x0 + x1);
+        rawInitCy = 0.5f * (y0 + y1);
+        rawInitSpan = (float) Math.hypot(x1 - x0, y1 - y0);
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+
+    void onRawTwoFingerMove(long nanos, float x0, float y0, float x1, float y1,
+                            float density, boolean naturalScroll, Sink sink) {
+        if (rawMode == RAW_IDLE) {
+            onRawTwoFingerDown(nanos, x0, y0, x1, y1, sink);
+            return;
+        }
+        float cx = 0.5f * (x0 + x1);
+        float cy = 0.5f * (y0 + y1);
+        if (rawMode == RAW_PENDING) {
+            float span = (float) Math.hypot(x1 - x0, y1 - y0);
+            float moveDist = (float) Math.hypot(cx - rawInitCx, cy - rawInitCy);
+            float spanDelta = Math.abs(span - rawInitSpan);
+            float slop = Math.max(4f, Math.max(1f, density) * 4f);
+            if (spanDelta >= slop && spanDelta > moveDist * 1.15f && rawInitSpan > MIN_PINCH_SPAN_PX) {
+                rawMode = RAW_PINCH;
+                onPinchDown(nanos, sink);
+                onPinchPointerDown(nanos, rawInitX0, rawInitY0, rawInitX1, rawInitY1, sink);
+                onPinchMove(nanos, x0, y0, x1, y1, sink);
+            } else if (moveDist >= slop) {
+                rawMode = RAW_SCROLL;
+                onSwipeDown(nanos, rawInitCx, rawInitCy, sink);
+                onSwipeMove(nanos, cx, cy, density, naturalScroll, sink);
+            }
+            return;
+        }
+        if (rawMode == RAW_SCROLL) {
+            onSwipeMove(nanos, cx, cy, density, naturalScroll, sink);
+        } else if (rawMode == RAW_PINCH) {
+            onPinchMove(nanos, x0, y0, x1, y1, sink);
+        }
+    }
+
+    void onRawTwoFingerEnd(long nanos, boolean canceled, Sink sink) {
+        int mode = rawMode;
+        rawMode = RAW_IDLE;
+        if (mode == RAW_SCROLL) {
+            onSwipeEnd(nanos, canceled, sink);
+        } else if (mode == RAW_PINCH) {
+            onPinchEnd(nanos, canceled, sink);
+        } else if (mode == RAW_PENDING && !canceled && sink != null
+                && (nanos - rawDownNanos) <= RAW_TAP_MAX_NS) {
+            sink.onSecondaryTap(nanos);
+        }
     }
 }

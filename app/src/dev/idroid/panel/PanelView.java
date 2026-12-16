@@ -281,7 +281,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 handleIosTrackpadPinch(nanos, phase, cumulativeScale);
             }
         }
+
+        @Override
+        public void onSecondaryTap(long nanos) {
+            if (link == null) return;
+            float px = mouseHasLast ? mouseLastX : 0.5f;
+            float py = mouseHasLast ? mouseLastY : 0.5f;
+            mouseCursorAwake = true;
+            link.pointer(nanos, 2, PanelLink.POINTER_ABSOLUTE, px, py);
+            link.pointer(nanos + 1_000_000L, 0, PanelLink.POINTER_ABSOLUTE, px, py);
+        }
     };
+    private int stylusLogBudget = 12;
     private long padTapDownMs;
     private float padTapStartX, padTapStartY;
     private int padTapMaxPointers;
@@ -2134,11 +2145,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int q = mapToPanel(px, py, pt);
         if (q < 0) return;
         float x = pt[0], y = pt[1];
+        float rawPressure = pressure;
+        float rawTilt = tiltRad;
         InputDevice dev = e.getDevice();
+        InputDevice.MotionRange pr = null;
+        InputDevice.MotionRange tr = null;
         if (dev != null) {
-            InputDevice.MotionRange pr = dev.getMotionRange(MotionEvent.AXIS_PRESSURE, e.getSource());
-            if (pr != null && pr.getRange() > 0f) {
+            pr = dev.getMotionRange(MotionEvent.AXIS_PRESSURE, e.getSource());
+            if (pr == null) pr = dev.getMotionRange(MotionEvent.AXIS_PRESSURE, InputDevice.SOURCE_STYLUS);
+            // Android TouchInputMapper normally already normalizes getPressure() into [0, 1].
+            // Some OEM stylus drivers (e.g. OnePlus/OPPO) advertise raw max (4096) in MotionRange
+            // while still reporting normalized [0, 1] values in MotionEvent; dividing an already
+            // normalized value by 4096 collapses pressure to ~0. Only rescale when the sample
+            // actually exceeds 1.0 or the declared range has a non-standard min or sub-1.0 max.
+            if (pr != null && pr.getRange() > 0f
+                    && (pressure > 1.0f || pr.getMin() != 0f || pr.getMax() < 1.0f)) {
                 pressure = (pressure - pr.getMin()) / pr.getRange();
+            }
+            tr = dev.getMotionRange(MotionEvent.AXIS_TILT, e.getSource());
+            if (tr == null) tr = dev.getMotionRange(MotionEvent.AXIS_TILT, InputDevice.SOURCE_STYLUS);
+            if (tr != null && tr.getMax() > 3.2f) {
+                tiltRad = (float) Math.toRadians(tiltRad);
             }
         }
         float clampedPressure = clamp01(pressure);
@@ -2151,6 +2178,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // +PI/2 = clockwise. iOS polar azimuth measures tip-to-barrel from +X clockwise:
         // barrel at +Y = +PI/2, rotated by q * PI/2 to match mapToPanel.
         float azimuthRad = ((orientRad + halfPi + q * halfPi) % twoPi + twoPi) % twoPi;
+        if (touching && stylusLogBudget > 0) {
+            stylusLogBudget--;
+            android.util.Log.i("iDroidStylus", "phase=" + phase + " src=0x" + Integer.toHexString(e.getSource())
+                    + " tt=" + e.getToolType(i) + " rawP=" + rawPressure + " p=" + clampedPressure
+                    + " prMax=" + (pr != null ? pr.getMax() : -1f)
+                    + " rawTilt=" + rawTilt + " tilt=" + tiltFromVerticalRad
+                    + " trMax=" + (tr != null ? tr.getMax() : -1f)
+                    + " orient=" + orientRad + " azim=" + azimuthRad);
+        }
         int flags = 0;
         if (inRange) flags |= PanelLink.STYLUS_FLAG_IN_RANGE;
         if (touching) {
@@ -2400,6 +2436,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
         // Route Android TouchpadInputMapper multi-finger gestures (2-finger swipe -> phased
         // scroll, 2-finger pinch -> phased scale) before button synthesis or pointer movement.
+        if ((classification != TouchpadGestures.CLASSIFICATION_NONE || e.getPointerCount() >= 2)
+                && ptrLogBudget > 0) {
+            ptrLogBudget--;
+            android.util.Log.i("iDroidPtr", "tp dev=" + e.getDeviceId()
+                    + " pad=" + isTouchpadDevice + " act=" + action
+                    + " cls=" + classification + " ptrs=" + e.getPointerCount()
+                    + " btn=" + mouseButtonMask(e));
+        }
         if (classification == TouchpadGestures.CLASSIFICATION_TWO_FINGER_SWIPE
                 || (touchpadGestures.isSwipeActive()
                     && (action == MotionEvent.ACTION_MOVE
@@ -2479,6 +2523,54 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     touchpadGestures.onPinchEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        // Fallback for OEM external touchpads (e.g. ColorOS / OnePlus keyboard covers) that send
+        // 2-finger streams with CLASSIFICATION_NONE or CLASSIFICATION_AMBIGUOUS_GESTURE instead of
+        // Android's TWO_FINGER_SWIPE / PINCH classifications.
+        if (isTouchpadDevice
+                && (classification == TouchpadGestures.CLASSIFICATION_NONE
+                    || classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE)
+                && (e.getPointerCount() >= 2 || touchpadGestures.isRawTwoFingerActive())) {
+            if (mouseButtons != 0) {
+                mouseButtons = 0;
+                link.pointer(timeOf(e), 0, 0, 0f, 0f);
+            }
+            switch (action) {
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (e.getPointerCount() >= 2) {
+                        float mx = 0.5f * (e.getX(0) + e.getX(1));
+                        float my = 0.5f * (e.getY(0) + e.getY(1));
+                        wakePointerAt(timeOf(e), mx, my, viewW, viewH);
+                        touchpadGestures.onRawTwoFingerDown(timeOf(e),
+                                e.getX(0), e.getY(0), e.getX(1), e.getY(1), gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (e.getPointerCount() >= 2) {
+                        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+                        for (int h = 0; h < e.getHistorySize(); ++h) {
+                            touchpadGestures.onRawTwoFingerMove(timeOf(e, h),
+                                    e.getHistoricalX(0, h), e.getHistoricalY(0, h),
+                                    e.getHistoricalX(1, h), e.getHistoricalY(1, h),
+                                    density, naturalScroll, gestureSink);
+                        }
+                        touchpadGestures.onRawTwoFingerMove(timeOf(e),
+                                e.getX(0), e.getY(0), e.getX(1), e.getY(1),
+                                density, naturalScroll, gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (e.getPointerCount() <= 2) {
+                        touchpadGestures.onRawTwoFingerEnd(timeOf(e), false, gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    touchpadGestures.onRawTwoFingerEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
                     return true;
                 default:
                     return true;

@@ -743,11 +743,21 @@ void add_virtual_services() {
           {"DeviceUsagePairs", make_usage_pairs(pairs)},
           {"ReportInterval", make_num(8333)},
       };
-      for (const auto& kv : extra) h.props.dict.emplace_back(kv.first, kv.second);
+      for (const auto& kv : extra) {
+        bool replaced = false;
+        for (auto& existing : h.props.dict) {
+          if (existing.first == kv.first) {
+            existing.second = kv.second;
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) h.props.dict.emplace_back(kv.first, kv.second);
+      }
       publish(std::move(h));
     };
     publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
-                {{"DisplayIntegrated", make_bool(true)}});
+                {{"DisplayIntegrated", make_bool(true)}, {"ProductID", make_num(0x0265)}});
     // Canonicalize the external USB keyboard HID service (0x01/0x06) into a single dynamically
     // hot-pluggable node (g_keyboard_node). Strip any baked-in (0x01, 0x06) node from previously
     // prepared registries first, then publish our canonical node whose runtime visibility is
@@ -1963,6 +1973,7 @@ struct SwapLayer {
   // takes one: the compositor may let go of a video's frame once it has given it.
   std::shared_ptr<void> held;
   bool ycbcr = false;  // the surface is YCbCr the scaler reads: a video's frames
+  bool full_layer = false;  // covers at least half the panel in both axes
 };
 struct Swap {
   uint32_t id = 0;
@@ -1989,9 +2000,15 @@ class Composer {
   // YCbCr layer, a video's frames, which the host cannot show (any other shows the swap's own
   // surface).
   static bool composes(const Swap& swap) {
-    for (const SwapLayer& l : swap.layers)
+    int full_count = 0;
+    for (const SwapLayer& l : swap.layers) {
       if (l.ycbcr) return true;
-    return false;
+      if (l.full_layer) ++full_count;
+    }
+    // On iOS/iPadOS, if QuartzCore submits multiple full-screen layers (e.g. a black backdrop
+    // under a detached RGB app/media layer on Instagram launch), compose them in order rather
+    // than presenting only layer 1 and dropping the visible upper layer.
+    return !identity::mac() && full_count >= 2;
   }
 
   // The surface to show for `swap`: its own where it is one, 0 where there is nothing to show.
@@ -2714,12 +2731,13 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
   head.event_count = 2;
 
-  // Parent must be a Hand digitizer collection (kHand + kOptCollection) so backboardd and
-  // UIKitCore walk the child Stylus event and read its tip_pressure, polar tilt, and azimuth.
+  // Parent is a Hand digitizer collection; match touch_from_host and native IOHIDEventCreateData
+  // by keeping kOptCollection macOS-only so iOS/iPadOS backboardd & UIKitCore walk the child
+  // Stylus event and propagate tip_pressure, polar tilt, and azimuth to UITouch/PencilKit.
   HidDigitizerEventData parent{};
   parent.size = sizeof parent;
   parent.type = kDigitizer;
-  parent.options = head.options | kOptDisplayIntegrated | kOptCollection;
+  parent.options = head.options | kOptDisplayIntegrated | (identity::mac() ? kOptCollection : 0);
   parent.x = cx;
   parent.y = cy;
   parent.transducer_type = kHand;
@@ -2729,7 +2747,7 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   HidDigitizerEventData tip{};
   tip.size = sizeof tip;
   tip.type = kDigitizer;
-  tip.options = head.options | kOptDisplayIntegrated | (eraser ? kOptInvert : 0);
+  tip.options = head.options | (eraser ? kOptInvert : 0);
   tip.depth = 1;
   tip.x = cx;
   tip.y = cy;
@@ -2753,6 +2771,7 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   tip.density = azimuth < 0.f ? 0.0 : azimuth >= kTwoPi ? 0.0 : static_cast<double>(azimuth);
   tip.irregularity = 1.0;  // +0x70: quality
   tip.major_radius = tip.minor_radius = 0.5;
+  tip.accuracy = 1.0;
 
   q[0].h = head;
   q[0].e = parent;
@@ -4648,6 +4667,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (iosurface::hold(id, &lp, &base)) {
                 layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
+                layer.full_layer = lp.width >= kPanelWidth / 2 && lp.height >= kPanelHeight / 2;
               }
               swap.layers.push_back(layer);
             }
@@ -4664,6 +4684,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
+          if (!mac && swap.layers.size() >= 2 &&
+              !said_before(0xC0600000ull | (static_cast<uint64_t>(swap.layers.size()) << 16) |
+                           (Composer::composes(swap) ? 1u : 0u))) {
+            logf("iokit: SwapEnd multi-layer count=%zu compose=%d surf=%u",
+                 swap.layers.size(), Composer::composes(swap) ? 1 : 0, swap.surface);
+          }
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
           }

@@ -467,6 +467,13 @@ final class Kernel {
             android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
             if (dev != null && !dev.isVirtual() && dev.isExternal()
                     && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                String name = dev.getName();
+                if (name != null) {
+                    String lower = name.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil")) {
+                        continue;
+                    }
+                }
                 return true;
             }
         }

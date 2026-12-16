@@ -22,4 +22,7 @@
     <string name="nav_output">Android のメディア出力</string>
     <string name="nav_back">戻る</string>
     <string name="nav_switcher">アプリスイッチャー</string>
+    <string name="nav_keyboard_toggle">ハードウェア／ソフトウェアキーボードを切り替え</string>
+    <string name="nav_keyboard_software">ソフトウェアキーボードに切り替えました</string>
+    <string name="nav_keyboard_hardware">ハードウェアキーボードに切り替えました</string>
 </resources>

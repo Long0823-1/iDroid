@@ -182,6 +182,57 @@ public final class TouchpadGesturesTest {
         check(sink.events.size() == 2 && sink.events.get(1).phase == TouchpadGestures.PHASE_CANCELLED,
                 "cancelActive closes open swipe with PHASE_CANCELLED");
 
+        // 6. OEM raw 2-finger fallback (CLASSIFICATION_NONE): scroll, pinch, and 2-finger tap.
+        final int[] secondaryTaps = {0};
+        TouchpadGestures.Sink rawSink = new TouchpadGestures.Sink() {
+            @Override
+            public void onScroll(long nanos, int phase, float dy, float dx) {
+                sink.onScroll(nanos, phase, dy, dx);
+            }
+            @Override
+            public void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale) {
+                sink.onPinch(nanos, phase, scaleDelta, cumulativeScale);
+            }
+            @Override
+            public void onSecondaryTap(long nanos) {
+                secondaryTaps[0]++;
+            }
+        };
+
+        // 6a. Raw 2-finger parallel drag -> scroll.
+        sink.events.clear();
+        g.onRawTwoFingerDown(700_000_000L, 400f, 400f, 500f, 400f, rawSink);
+        check(g.isRawTwoFingerActive() && sink.events.isEmpty(), "raw 2-finger down stays pending");
+        g.onRawTwoFingerMove(708_000_000L, 400f, 460f, 500f, 460f, 2.0f, true, rawSink);
+        check(sink.events.size() == 1 && !sink.events.get(0).pinch
+                && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
+                "raw 2-finger parallel drag switches to scroll PHASE_BEGAN");
+        g.onRawTwoFingerEnd(716_000_000L, false, rawSink);
+        check(!g.isRawTwoFingerActive() && sink.events.size() == 2
+                && sink.events.get(1).phase == TouchpadGestures.PHASE_ENDED,
+                "raw 2-finger scroll ends cleanly");
+        check(secondaryTaps[0] == 0, "scroll must not trigger secondary tap");
+
+        // 6b. Raw 2-finger spread -> pinch.
+        sink.events.clear();
+        g.onRawTwoFingerDown(800_000_000L, 400f, 400f, 600f, 400f, rawSink);
+        g.onRawTwoFingerMove(808_000_000L, 350f, 400f, 650f, 400f, 2.0f, true, rawSink);
+        check(sink.events.size() == 2 && sink.events.get(0).pinch
+                && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN
+                && sink.events.get(1).phase == TouchpadGestures.PHASE_CHANGED,
+                "raw 2-finger spread switches to pinch");
+        checkNear(sink.events.get(1).b, 1.5f, 1e-4f, "raw 2-finger pinch cumulative scale 300/200 = 1.5");
+        g.onRawTwoFingerEnd(816_000_000L, false, rawSink);
+        check(!g.isRawTwoFingerActive() && sink.events.size() == 3
+                && sink.events.get(2).phase == TouchpadGestures.PHASE_ENDED,
+                "raw 2-finger pinch ends cleanly");
+
+        // 6c. Quick raw 2-finger tap -> secondary click.
+        sink.events.clear();
+        g.onRawTwoFingerDown(900_000_000L, 400f, 400f, 500f, 400f, rawSink);
+        g.onRawTwoFingerEnd(980_000_000L, false, rawSink);
+        check(secondaryTaps[0] == 1 && sink.events.isEmpty(), "quick raw 2-finger tap emits secondary click");
+
         System.out.println("TouchpadGesturesTest: ok");
     }
 }

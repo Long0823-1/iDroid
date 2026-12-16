@@ -22,4 +22,7 @@
     <string name="nav_back">返回</string>
     <string name="nav_switcher">多任务</string>
     <string name="nav_output">安卓媒体输出</string>
+    <string name="nav_keyboard_toggle">切换实体/屏幕键盘</string>
+    <string name="nav_keyboard_software">已切换为屏幕键盘</string>
+    <string name="nav_keyboard_hardware">已切换为实体键盘</string>
 </resources>

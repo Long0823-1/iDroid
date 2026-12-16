@@ -458,7 +458,7 @@ func makeDisk(root, ikernel string) error {
 	}
 	if string(magic) != "NXSB" {
 		os.Remove(image)
-		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
+		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 24))
 	}
 	return nil
 }

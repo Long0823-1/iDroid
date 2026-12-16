@@ -452,7 +452,12 @@ bool cssc(mcontext_t& m, uint32_t insn) {
 // Fallback for FEAT_MTE / Apple TPRO memory-tagging instructions when memory tagging is off.
 bool mte_tpro(mcontext_t& m, uint32_t insn) {
   if ((insn & 0xffff0000u) == 0xd5900000u || (insn & 0xffff0000u) == 0xd5940000u) {
-    m.pc += 4;  // TCHANGEF / TCHANGEB
+    m.pc += 4;  // TCHANGEF / TCHANGEB (Apple TPRO)
+    return true;
+  }
+  if (!g_mte) return false;
+  if ((insn & 0xfffff0ffu) == 0xd503409fu) {  // MSR TCO, #imm
+    m.pc += 4;
     return true;
   }
   if ((insn & 0xffe0fc00u) == 0x9ac01000u) {  // IRG Xd|SP, Xn|SP, Xm
@@ -463,13 +468,71 @@ bool mte_tpro(mcontext_t& m, uint32_t insn) {
     m.pc += 4;
     return true;
   }
+  if ((insn & 0xffe0fc00u) == 0x9ac01400u) {  // GMI Xd, Xn|SP, Xm
+    const unsigned rd = insn & 31u, rm = (insn >> 16) & 31u;
+    if (rd != 31) m.regs[rd] = rm == 31 ? 0ull : m.regs[rm];
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffc0c000u) == 0x91800000u || (insn & 0xffc0c000u) == 0xd1800000u) {  // ADDG / SUBG
+    const unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
+    const uint64_t uimm = static_cast<uint64_t>((insn >> 16) & 0x3fu) * 16ull;
+    const uint64_t base = rn == 31 ? m.sp : m.regs[rn];
+    const uint64_t res = (insn & (1u << 30)) ? (base - uimm) : (base + uimm);
+    if (rd == 31) m.sp = res;
+    else m.regs[rd] = res;
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xdfe0fc00u) == 0x9ac00000u) {  // SUBP (bit 29 == 0) / SUBPS (bit 29 == 1)
+    const unsigned rd = insn & 31u, rn = (insn >> 5) & 31u, rm = (insn >> 16) & 31u;
+    const auto mask56 = [](uint64_t v) { return static_cast<int64_t>(v << 8) >> 8; };
+    const int64_t a = mask56(rn == 31 ? m.sp : m.regs[rn]);
+    const int64_t b = mask56(rm == 31 ? m.sp : m.regs[rm]);
+    const uint64_t diff = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+    if (rd != 31) m.regs[rd] = diff;
+    if (insn & (1u << 29)) {
+      const bool n = (diff >> 63) != 0;
+      const bool z = diff == 0;
+      const bool c = static_cast<uint64_t>(a) >= static_cast<uint64_t>(b);
+      const bool v = ((a ^ b) < 0) && ((a ^ static_cast<int64_t>(diff)) < 0);
+      m.pstate = (m.pstate & ~0xf0000000ull) | (uint64_t{n} << 31) | (uint64_t{z} << 30) |
+                 (uint64_t{c} << 29) | (uint64_t{v} << 28);
+    }
+    m.pc += 4;
+    return true;
+  }
   if ((insn & 0xffe00c00u) == 0xd9600000u) {  // LDG Xt, [Xn|SP, #simm9*16]
     const unsigned rt = insn & 31u, rn = (insn >> 5) & 31u;
     if (rt != 31) m.regs[rt] = (rn == 31 ? m.sp : m.regs[rn]) & ~(0xfull << 56);
     m.pc += 4;
     return true;
   }
-  if ((insn & 0xffe00c00u) == 0xd9200000u) {  // STG Xt, [Xn|SP, #simm9*16]
+  // STG (0xd92), STZG (0xd96), ST2G (0xd9a), STZ2G (0xd9e) with mode bits [11:10] != 00:
+  // 01 = post-index, 10 = signed offset, 11 = pre-index.
+  if ((insn & 0xff200000u) == 0xd9200000u && (insn & 0x0c00u) != 0) {
+    const unsigned mode = (insn >> 10) & 3u;
+    const unsigned rn = (insn >> 5) & 31u;
+    const int64_t simm9 = static_cast<int64_t>(static_cast<int32_t>((insn >> 12) << 23) >> 23) * 16;
+    const uint64_t base = rn == 31 ? m.sp : m.regs[rn];
+    const uint64_t addr = (mode == 1u) ? base : static_cast<uint64_t>(static_cast<int64_t>(base) + simm9);
+    const bool zero = (insn & (1u << 22)) != 0;   // STZG / STZ2G
+    const size_t zlen = (insn & (1u << 23)) ? 32 : 16;
+    if (zero) {
+      if (!vm::range_in_guest(addr, zlen)) return false;
+      static const uint8_t zeros[32] = {};
+      iovec local{const_cast<uint8_t*>(zeros), zlen};
+      iovec remote{reinterpret_cast<void*>(addr), zlen};
+      const int saved_errno = errno;
+      const auto bytes = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
+      errno = saved_errno;
+      if (bytes != static_cast<ssize_t>(zlen)) return false;
+    }
+    if (mode == 1u || mode == 3u) {
+      const uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + simm9);
+      if (rn == 31) m.sp = wb;
+      else m.regs[rn] = wb;
+    }
     m.pc += 4;
     return true;
   }
@@ -567,7 +630,7 @@ bool emulate(ucontext_t* uc) {
   if (g_pauth_lr && pauth_lr(m, insn)) return true;
   if (g_cpa && cpa(m, insn)) return true;
   if (g_cssc && cssc(m, insn)) return true;
-  if (g_mte && mte_tpro(m, insn)) return true;
+  if (mte_tpro(m, insn)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)

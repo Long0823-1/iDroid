@@ -825,7 +825,9 @@ static IMP gOrigAKSessGetHeaders = NULL;
 static IMP gOrigAKSessGetReqOrHeaders = NULL;
 static IMP gOrigAKSessHeadersForReq = NULL;
 static IMP gOrigAKSessHeadersForReqComp = NULL;
+static IMP gOrigAACtxGetHeaders = NULL;
 static BOOL gHookedAKAppleIDSession = NO;
+static BOOL gHookedAAURLSessionContext = NO;
 
 static NSLock *gRespLock = nil;
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBodies = nil;
@@ -1822,12 +1824,15 @@ static NSDictionary *alignAppleIDSessionHeaders(NSDictionary *hdrs, NSURLRequest
   BOOL tracked = isGSATrackedURL(url);
   BOOL isSetupICloud = [host containsString:@"setup.icloud.com"];
 
-  // Strip failed SEP BAA attestation headers that do not belong on the provisioned Mac profile.
+  // Strip failed SEP BAA attestation headers (and iOS-only device-type / LDUID headers on
+  // setup.icloud.com) that do not belong on the provisioned Mac profile.
   NSUInteger strippedBAA = 0;
   for (id k in [m allKeys]) {
     if ([k isKindOfClass:[NSString class]]) {
       NSString *lk = [(NSString *)k lowercaseString];
-      if ([lk containsString:@"-baa"] || [lk containsString:@"baa-"]) {
+      if ([lk containsString:@"-baa"] || [lk containsString:@"baa-"] ||
+          (isSetupICloud && ([lk isEqualToString:@"x-apple-i-device-type"] ||
+                             [lk isEqualToString:@"x-apple-i-lduid"]))) {
         [m removeObjectForKey:k];
         strippedBAA++;
       }
@@ -1915,36 +1920,65 @@ static void hooked_akSessHeadersForReqComp(
   ((void (*)(id, SEL, id, id))gOrigAKSessHeadersForReqComp)(self, _cmd, req, wrapped);
 }
 
+static void hooked_aaCtxGetHeaders(
+    id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task,
+    NSURLResponse *resp, void (^completionHandler)(BOOL, NSDictionary *)) {
+  NSURLRequest *origReq = task.currentRequest ?: task.originalRequest;
+  void (^wrapped)(BOOL, NSDictionary *) = completionHandler
+      ? ^(BOOL shouldRetry, NSDictionary *hdrs) {
+          NSDictionary *aligned = alignAppleIDSessionHeaders(hdrs, origReq, "AAURLSessionContext");
+          completionHandler(shouldRetry, aligned);
+        }
+      : nil;
+  ((void (*)(id, SEL, id, id, id, id))gOrigAACtxGetHeaders)(self, _cmd, session, task, resp, wrapped);
+}
+
 static void installAppleIDSessionHooksIfPresent(void) {
   Class cls = NSClassFromString(@"AKAppleIDSession");
-  if (!cls) return;
-  [gLock lock];
-  BOOL done = gHookedAKAppleIDSession;
-  if (!done) gHookedAKAppleIDSession = YES;
-  [gLock unlock];
-  if (done) return;
-
-  Method m1 = class_getInstanceMethod(
-      cls, NSSelectorFromString(@"URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
-  if (m1) {
-    gOrigAKSessGetHeaders = method_setImplementation(m1, (IMP)hooked_akSessGetHeaders);
-    alog(@"hooked -[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+  if (cls) {
+    [gLock lock];
+    BOOL done = gHookedAKAppleIDSession;
+    if (!done) gHookedAKAppleIDSession = YES;
+    [gLock unlock];
+    if (!done) {
+      Method m1 = class_getInstanceMethod(
+          cls, NSSelectorFromString(@"URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
+      if (m1) {
+        gOrigAKSessGetHeaders = method_setImplementation(m1, (IMP)hooked_akSessGetHeaders);
+        alog(@"hooked -[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+      }
+      Method m2 = class_getInstanceMethod(
+          cls, NSSelectorFromString(@"URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:"));
+      if (m2) {
+        gOrigAKSessGetReqOrHeaders = method_setImplementation(m2, (IMP)hooked_akSessGetReqOrHeaders);
+        alog(@"hooked -[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
+      }
+      Method m3 = class_getInstanceMethod(cls, NSSelectorFromString(@"appleIDHeadersForRequest:"));
+      if (m3) {
+        gOrigAKSessHeadersForReq = method_setImplementation(m3, (IMP)hooked_akSessHeadersForReq);
+        alog(@"hooked -[AKAppleIDSession appleIDHeadersForRequest:]");
+      }
+      Method m4 = class_getInstanceMethod(cls, NSSelectorFromString(@"appleIDHeadersForRequest:completion:"));
+      if (m4) {
+        gOrigAKSessHeadersForReqComp = method_setImplementation(m4, (IMP)hooked_akSessHeadersForReqComp);
+        alog(@"hooked -[AKAppleIDSession appleIDHeadersForRequest:completion:]");
+      }
+    }
   }
-  Method m2 = class_getInstanceMethod(
-      cls, NSSelectorFromString(@"URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:"));
-  if (m2) {
-    gOrigAKSessGetReqOrHeaders = method_setImplementation(m2, (IMP)hooked_akSessGetReqOrHeaders);
-    alog(@"hooked -[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
-  }
-  Method m3 = class_getInstanceMethod(cls, NSSelectorFromString(@"appleIDHeadersForRequest:"));
-  if (m3) {
-    gOrigAKSessHeadersForReq = method_setImplementation(m3, (IMP)hooked_akSessHeadersForReq);
-    alog(@"hooked -[AKAppleIDSession appleIDHeadersForRequest:]");
-  }
-  Method m4 = class_getInstanceMethod(cls, NSSelectorFromString(@"appleIDHeadersForRequest:completion:"));
-  if (m4) {
-    gOrigAKSessHeadersForReqComp = method_setImplementation(m4, (IMP)hooked_akSessHeadersForReqComp);
-    alog(@"hooked -[AKAppleIDSession appleIDHeadersForRequest:completion:]");
+  Class aaCtx = NSClassFromString(@"AAURLSessionContext");
+  if (aaCtx) {
+    [gLock lock];
+    BOOL doneAA = gHookedAAURLSessionContext;
+    if (!doneAA) gHookedAAURLSessionContext = YES;
+    [gLock unlock];
+    if (!doneAA) {
+      Method maa = class_getInstanceMethod(
+          aaCtx, NSSelectorFromString(@"URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
+      if (maa) {
+        gOrigAACtxGetHeaders = method_setImplementation(maa, (IMP)hooked_aaCtxGetHeaders);
+        alog(@"hooked -[AAURLSessionContext URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+      }
+    }
   }
 }
 

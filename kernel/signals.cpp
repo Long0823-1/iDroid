@@ -1231,6 +1231,11 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)fault_addr);
+  if (sig == SIGILL && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
+    uint32_t insn = 0;
+    memcpy(&insn, reinterpret_cast<const void*>(m.pc), 4);
+    logf("  insn %08x", insn);
+  }
   log_vma_for("pc", m.pc);
   if (sig == SIGSEGV || sig == SIGBUS) log_vma_for("fault", fault_addr);
   for (int i = 0; i < 30; i += 4)
@@ -1256,6 +1261,11 @@ bool emulate_sysreg(ucontext_t* uc) {
   uint64_t value = 0;
   switch (reg) {
     case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect): no-op
+    case 0xDA03:  // S3_3_C4_C0_3: Apple TPRO / arm64e_x1 state register: read 0 / no-op
+    case 0xDA25:  // S3_3_C4_C2_5: DIT
+    case 0xDA26:  // S3_3_C4_C2_6: SSBS
+    case 0xDA27:  // S3_3_C4_C2_7: TCO (FEAT_MTE)
+    case 0xDD24:  // S3_3_C10_C2_4: POR_EL0 (FEAT_S1POE)
     case 0xDE85:  // S3_3_C13_C0_5: TPIDR2_EL0 (SME) when the host lacks it
       break;
     case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0

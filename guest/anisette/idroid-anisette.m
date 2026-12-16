@@ -1218,6 +1218,14 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
         if (bodyDevReplaced > 0) modified = YES;
       }
       if ([host containsString:@"setup.icloud.com"] && devID.length) {
+        if ([root[@"client-id"] isKindOfClass:[NSString class]]) {
+          NSString *cid = (NSString *)root[@"client-id"];
+          if ([cid caseInsensitiveCompare:devID] != NSOrderedSame) {
+            root[@"client-id"] = devID;
+            bodyDevReplaced++;
+            modified = YES;
+          }
+        }
         NSMutableDictionary *uinfo =
             [root[@"userInfo"] isKindOfClass:[NSMutableDictionary class]] ? root[@"userInfo"] : nil;
         if (uinfo && [uinfo[@"client-id"] isKindOfClass:[NSString class]]) {
@@ -2443,6 +2451,107 @@ static id hooked_generalSpecifiers(id self, SEL _cmd) {
   return res;
 }
 
+static BOOL gHookedAASigningSession = NO;
+static BOOL gHookedAAAbsintheSigner = NO;
+static BOOL gHookedAAAbsintheContext = NO;
+
+static void installAbsintheHooksIfPresent(void) {
+  Class ssCls = NSClassFromString(@"AASigningSession");
+  if (ssCls) {
+    [gLock lock];
+    BOOL doneSS = gHookedAASigningSession;
+    if (!doneSS) gHookedAASigningSession = YES;
+    [gLock unlock];
+    if (!doneSS) {
+      Method me = class_getInstanceMethod(ssCls, NSSelectorFromString(@"establishSessionWithError:"));
+      if (me) {
+        char *retType = method_copyReturnType(me);
+        if (retType && (retType[0] == 'v')) {
+          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionVoid);
+          alog(@"hooked -[AASigningSession establishSessionWithError:] (void)");
+        } else if (retType && (retType[0] == 'B' || retType[0] == 'c')) {
+          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionBool);
+          alog(@"hooked -[AASigningSession establishSessionWithError:] (BOOL)");
+        } else {
+          alog(@"AASigningSession establishSessionWithError: retType=%s (unhooked)", retType ?: "?");
+        }
+        free(retType);
+      }
+      Method msig = class_getInstanceMethod(ssCls, NSSelectorFromString(@"signatureForData:"));
+      if (msig) {
+        gOrigSigningSessionSig = method_setImplementation(msig, (IMP)hooked_signingSessionSig);
+        alog(@"hooked -[AASigningSession signatureForData:]");
+      }
+    }
+  }
+  Class abCls = NSClassFromString(@"AAAbsintheSigner");
+  if (abCls) {
+    [gLock lock];
+    BOOL doneAB = gHookedAAAbsintheSigner;
+    if (!doneAB) gHookedAAAbsintheSigner = YES;
+    [gLock unlock];
+    if (!doneAB) {
+      Method ma = class_getInstanceMethod(abCls, NSSelectorFromString(@"signatureForData:completion:"));
+      if (ma) {
+        gOrigAbsintheSig = method_setImplementation(ma, (IMP)hooked_absintheSig);
+        alog(@"hooked -[AAAbsintheSigner signatureForData:completion:]");
+      }
+    }
+  }
+  Class ctxCls = NSClassFromString(@"AAAbsintheContext");
+  if (ctxCls) {
+    [gLock lock];
+    BOOL doneCtx = gHookedAAAbsintheContext;
+    if (!doneCtx) gHookedAAAbsintheContext = YES;
+    [gLock unlock];
+    if (!doneCtx) {
+      unsigned int mcnt = 0;
+      Method *mlist = class_copyMethodList(ctxCls, &mcnt);
+      NSMutableArray<NSString *> *mnames = [NSMutableArray array];
+      for (unsigned int i = 0; i < mcnt; ++i) {
+        SEL s = method_getName(mlist[i]);
+        const char *sn = sel_getName(s);
+        const char *enc = method_getTypeEncoding(mlist[i]);
+        [mnames addObject:[NSString stringWithFormat:@"%s(%s)", sn, enc ?: "?"]];
+        // Discover NACInit dynamically across iOS versions (takes (NSData*, NSError**) -> NSData*).
+        if (!gOrigAbsCtxInit && strcmp(sn, "cao1NI5PNJBn:error:") != 0 &&
+            strstr(sn, ":error:") != NULL && method_getNumberOfArguments(mlist[i]) == 4) {
+          char *rt = method_copyReturnType(mlist[i]);
+          if (rt && rt[0] == '@') {
+            gAbsCtxInitSel = s;
+            gOrigAbsCtxInit = method_setImplementation(mlist[i], (IMP)hooked_absCtxInit);
+            alog(@"hooked -[AAAbsintheContext %s] (NACInit)", sn);
+          }
+          free(rt);
+        }
+      }
+      free(mlist);
+      alog(@"AAAbsintheContext methods(%u): %@", mcnt, [mnames componentsJoinedByString:@", "]);
+      Method mKey = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"R6XtwiyjL3q2:error:"));
+      if (mKey) {
+        char *rt = method_copyReturnType(mKey);
+        if (rt && (rt[0] == 'B' || rt[0] == 'c')) {
+          gOrigAbsCtxKeyEst = method_setImplementation(mKey, (IMP)hooked_absCtxKeyEst);
+          alog(@"hooked -[AAAbsintheContext R6XtwiyjL3q2:error:]");
+        }
+        free(rt);
+      }
+      Method mSign = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"cao1NI5PNJBn:error:"));
+      if (mSign) {
+        char *rt = method_copyReturnType(mSign);
+        if (rt && rt[0] == '@') {
+          gOrigAbsCtxSign = method_setImplementation(mSign, (IMP)hooked_absCtxSign);
+          alog(@"hooked -[AAAbsintheContext cao1NI5PNJBn:error:]");
+        }
+        free(rt);
+      }
+      if ([gProcName isEqualToString:@"Preferences"]) {
+        runAbsintheProbeIfRequested();
+      }
+    }
+  }
+}
+
 __attribute__((constructor))
 static void idroid_anisette_init(void) {
   @autoreleasepool {
@@ -2559,6 +2668,7 @@ static void idroid_anisette_init(void) {
 
     installAppleIDSessionHooksIfPresent();
     installDeviceProvisioningHooksIfPresent();
+    installAbsintheHooksIfPresent();
     (void)[[NSNotificationCenter defaultCenter]
         addObserverForName:NSBundleDidLoadNotification
                     object:nil
@@ -2567,83 +2677,7 @@ static void idroid_anisette_init(void) {
                   (void)note;
                   installAppleIDSessionHooksIfPresent();
                   installDeviceProvisioningHooksIfPresent();
+                  installAbsintheHooksIfPresent();
                 }];
-
-    Class ssCls = NSClassFromString(@"AASigningSession");
-    if (ssCls) {
-      Method me = class_getInstanceMethod(ssCls, NSSelectorFromString(@"establishSessionWithError:"));
-      if (me) {
-        char *retType = method_copyReturnType(me);
-        if (retType && (retType[0] == 'v')) {
-          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionVoid);
-          alog(@"hooked -[AASigningSession establishSessionWithError:] (void)");
-        } else if (retType && (retType[0] == 'B' || retType[0] == 'c')) {
-          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionBool);
-          alog(@"hooked -[AASigningSession establishSessionWithError:] (BOOL)");
-        } else {
-          alog(@"AASigningSession establishSessionWithError: retType=%s (unhooked)", retType ?: "?");
-        }
-        free(retType);
-      }
-      Method msig = class_getInstanceMethod(ssCls, NSSelectorFromString(@"signatureForData:"));
-      if (msig) {
-        gOrigSigningSessionSig = method_setImplementation(msig, (IMP)hooked_signingSessionSig);
-        alog(@"hooked -[AASigningSession signatureForData:]");
-      }
-    }
-    Class abCls = NSClassFromString(@"AAAbsintheSigner");
-    if (abCls) {
-      Method ma = class_getInstanceMethod(abCls, NSSelectorFromString(@"signatureForData:completion:"));
-      if (ma) {
-        gOrigAbsintheSig = method_setImplementation(ma, (IMP)hooked_absintheSig);
-        alog(@"hooked -[AAAbsintheSigner signatureForData:completion:]");
-      }
-    }
-    Class ctxCls = NSClassFromString(@"AAAbsintheContext");
-    if (ctxCls) {
-      unsigned int mcnt = 0;
-      Method *mlist = class_copyMethodList(ctxCls, &mcnt);
-      NSMutableArray<NSString *> *mnames = [NSMutableArray array];
-      for (unsigned int i = 0; i < mcnt; ++i) {
-        SEL s = method_getName(mlist[i]);
-        const char *sn = sel_getName(s);
-        const char *enc = method_getTypeEncoding(mlist[i]);
-        [mnames addObject:[NSString stringWithFormat:@"%s(%s)", sn, enc ?: "?"]];
-        // Discover NACInit dynamically across iOS versions (takes (NSData*, NSError**) -> NSData*).
-        if (!gOrigAbsCtxInit && strcmp(sn, "cao1NI5PNJBn:error:") != 0 &&
-            strstr(sn, ":error:") != NULL && method_getNumberOfArguments(mlist[i]) == 4) {
-          char *rt = method_copyReturnType(mlist[i]);
-          if (rt && rt[0] == '@') {
-            gAbsCtxInitSel = s;
-            gOrigAbsCtxInit = method_setImplementation(mlist[i], (IMP)hooked_absCtxInit);
-            alog(@"hooked -[AAAbsintheContext %s] (NACInit)", sn);
-          }
-          free(rt);
-        }
-      }
-      free(mlist);
-      alog(@"AAAbsintheContext methods(%u): %@", mcnt, [mnames componentsJoinedByString:@", "]);
-      Method mKey = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"R6XtwiyjL3q2:error:"));
-      if (mKey) {
-        char *rt = method_copyReturnType(mKey);
-        if (rt && (rt[0] == 'B' || rt[0] == 'c')) {
-          gOrigAbsCtxKeyEst = method_setImplementation(mKey, (IMP)hooked_absCtxKeyEst);
-          alog(@"hooked -[AAAbsintheContext R6XtwiyjL3q2:error:]");
-        }
-        free(rt);
-      }
-      Method mSign = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"cao1NI5PNJBn:error:"));
-      if (mSign) {
-        char *rt = method_copyReturnType(mSign);
-        if (rt && rt[0] == '@') {
-          gOrigAbsCtxSign = method_setImplementation(mSign, (IMP)hooked_absCtxSign);
-          alog(@"hooked -[AAAbsintheContext cao1NI5PNJBn:error:]");
-        }
-        free(rt);
-      }
-      if ([gProcName isEqualToString:@"Preferences"]) {
-        runAbsintheProbeIfRequested();
-      }
-    }
   }
 }

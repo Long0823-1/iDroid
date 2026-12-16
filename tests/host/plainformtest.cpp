@@ -65,7 +65,10 @@ constexpr Case kPauthLr[] = {
 
 constexpr Case kCpa[] = {
     {"addpt x9, x8, x11, lsl #2 -> add uxtx", 0x9a0b2909u, 0x8b2b6909u},
+    {"addpt x25, x24, x9, lsl #5 -> add lsl", 0x9a093719u, 0x8b091719u},
+    {"addpt sp, sp, x0, lsl #5 -> left for software", 0x9a0037ffu, 0u},
     {"subpt x3, x3, x4 -> sub uxtx", 0xda042063u, 0xcb246063u},
+    {"subpt x1, x2, x3, lsl #6 -> sub lsl", 0xda033841u, 0xcb031841u},
     {"maddpt x0, x1, x2, x3 -> madd", 0x9b620c20u, 0x9b020c20u},
     {"msubpt x0, x1, x2, x3 -> msub", 0x9b628c20u, 0x9b028c20u},
 };

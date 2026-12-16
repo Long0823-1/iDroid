@@ -436,6 +436,8 @@ const (
 	cpaSubpt       = 0xDA002000 // SUBPT Xd|SP, Xn|SP, Xm{, lsl #imm3}
 	addUxtx        = 0x8B206000 // ADD Xd|SP, Xn|SP, Xm, UXTX #imm3
 	subUxtx        = 0xCB206000 // SUB Xd|SP, Xn|SP, Xm, UXTX #imm3
+	addLsl         = 0x8B000000 // ADD Xd, Xn, Xm, LSL #imm6 (Rd != 31, Rn != 31)
+	subLsl         = 0xCB000000 // SUB Xd, Xn, Xm, LSL #imm6 (Rd != 31, Rn != 31)
 	cpaMaddSubMask = 0xFFE08000
 	cpaMaddpt      = 0x9B600000 // MADDPT Xd, Xn, Xm, Xa
 	cpaMsubpt      = 0x9B608000 // MSUBPT Xd, Xn, Xm, Xa
@@ -543,10 +545,22 @@ func plainPauth(w uint32) uint32 {
 		w&autSppcMask == autSppc,
 		w&autSppcrMask == autSppcr:
 		return insnNop
-	case w&cpaAddSubMask == cpaAddpt && (w>>10)&7 <= 4:
-		return addUxtx | w&0x001F1FFF
-	case w&cpaAddSubMask == cpaSubpt && (w>>10)&7 <= 4:
-		return subUxtx | w&0x001F1FFF
+	case w&cpaAddSubMask == cpaAddpt:
+		if (w>>10)&7 <= 4 {
+			return addUxtx | w&0x001F1FFF
+		}
+		if w&0x1F != 0x1F && (w>>5)&0x1F != 0x1F {
+			return addLsl | w&0x001F1FFF
+		}
+		return 0
+	case w&cpaAddSubMask == cpaSubpt:
+		if (w>>10)&7 <= 4 {
+			return subUxtx | w&0x001F1FFF
+		}
+		if w&0x1F != 0x1F && (w>>5)&0x1F != 0x1F {
+			return subLsl | w&0x001F1FFF
+		}
+		return 0
 	case w&cpaMaddSubMask == cpaMaddpt:
 		return insnMadd | w&0x001F7FFF
 	case w&cpaMaddSubMask == cpaMsubpt:

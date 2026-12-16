@@ -322,8 +322,7 @@ bool cpa(mcontext_t& m, uint32_t insn) {
   const unsigned rd = insn & 31u;
   const unsigned rn = (insn >> 5) & 31u;
   const unsigned rm = (insn >> 16) & 31u;
-  if (((insn & 0xffe0e000u) == 0x9a002000u || (insn & 0xffe0e000u) == 0xda002000u) &&
-      ((insn >> 10) & 7u) <= 4u) {
+  if ((insn & 0xffe0e000u) == 0x9a002000u || (insn & 0xffe0e000u) == 0xda002000u) {
     const unsigned shift = (insn >> 10) & 7u;
     const uint64_t lhs = rn == 31 ? m.sp : m.regs[rn];
     const uint64_t rhs = (rm == 31 ? 0ull : m.regs[rm]) << shift;

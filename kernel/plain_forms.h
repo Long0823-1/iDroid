@@ -47,10 +47,20 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
       return 0xd65f03c0u;
   }
   if (lacks.cpa) {
-    if ((w & 0xffe0e000u) == 0x9a002000u && ((w >> 10) & 7u) <= 4u)
-      return 0x8b206000u | (w & 0x001f1fffu);  // ADDPT -> ADD UXTX
-    if ((w & 0xffe0e000u) == 0xda002000u && ((w >> 10) & 7u) <= 4u)
-      return 0xcb206000u | (w & 0x001f1fffu);  // SUBPT -> SUB UXTX
+    if ((w & 0xffe0e000u) == 0x9a002000u) {  // ADDPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
+      const unsigned shift = (w >> 10) & 7u;
+      if (shift <= 4u) return 0x8b206000u | (w & 0x001f1fffu);  // ADD UXTX #0..4
+      if ((w & 31u) != 31u && ((w >> 5) & 31u) != 31u)
+        return 0x8b000000u | (w & 0x001f1fffu);  // ADD Xd, Xn, Xm, LSL #5..7
+      return 0;
+    }
+    if ((w & 0xffe0e000u) == 0xda002000u) {  // SUBPT Xd|SP, Xn|SP, Xm{, LSL #imm3}
+      const unsigned shift = (w >> 10) & 7u;
+      if (shift <= 4u) return 0xcb206000u | (w & 0x001f1fffu);  // SUB UXTX #0..4
+      if ((w & 31u) != 31u && ((w >> 5) & 31u) != 31u)
+        return 0xcb000000u | (w & 0x001f1fffu);  // SUB Xd, Xn, Xm, LSL #5..7
+      return 0;
+    }
     if ((w & 0xffe08000u) == 0x9b600000u)
       return 0x9b000000u | (w & 0x001f7fffu);  // MADDPT -> MADD
     if ((w & 0xffe08000u) == 0x9b608000u)
@@ -66,6 +76,7 @@ inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
          (w & 0xffe0e000u) == 0x8b206000u || (w & 0xffe0e000u) == 0xcb206000u ||
+         (w & 0xffe0e000u) == 0x8b000000u || (w & 0xffe0e000u) == 0xcb000000u ||
          (w & 0xffe00000u) == 0x9b000000u ||
          (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
 }

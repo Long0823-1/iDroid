@@ -67,6 +67,7 @@ HOST_TESTS="
   threadinfotest
   shmtest
   inocachetest
+  septest
 "
 
 have_prebuilt_tests() {
@@ -177,6 +178,7 @@ if [ -x "$CXX" ]; then
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test septest        tests/host/septest.cpp "$OBJ/sep.o" "$OBJ/log.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -274,6 +276,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/septest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/septest.cpp kernel/sep.cpp kernel/log.cpp -o build/host/septest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

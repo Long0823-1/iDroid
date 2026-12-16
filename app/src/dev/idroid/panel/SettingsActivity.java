@@ -517,7 +517,7 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
-                    prefs.getBoolean(CameraLink.ENABLED, true),
+                    CameraLink.isEnabled(this, Device.PHONE),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
             if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
                 ui.switchRow(guest, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
@@ -533,6 +533,19 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+        } else if (Device.current(this).ipad()) {
+            Device pad = Device.current(this);
+            LinearLayout guest = group(null);
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, pad.words(getString(R.string.settings_camera)).toString(),
+                    pad.words(getString(R.string.settings_camera_detail)).toString(),
+                    CameraLink.isEnabled(this, pad),
+                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+            if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
+                ui.switchRow(guest, pad.words(getString(R.string.camera_wide)).toString(),
+                        pad.words(getString(R.string.camera_wide_detail)).toString(),
+                        prefs.getBoolean(CameraLink.PREFER_WIDE, false),
+                        (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
         }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),

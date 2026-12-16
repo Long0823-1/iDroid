@@ -43,6 +43,15 @@ final class CameraLink implements Closeable {
     static final String ENABLED = "iphone_camera_enabled";
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
+
+    /**
+     * Enabled by default on iPhone, off by default on iPad where cameracaptured keeps an open
+     * Metal/Vulkan capture context burning ~40-80% of the GPU control ring even while idle.
+     */
+    static boolean isEnabled(Context c, Device d) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(ENABLED, d == Device.PHONE);
+    }
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");

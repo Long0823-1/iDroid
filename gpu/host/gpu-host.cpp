@@ -69,6 +69,7 @@
 #include <ctime>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -447,6 +448,12 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+    {
+      std::lock_guard<std::mutex> rel(surface_rel_lock_);
+      surface_rel_running_ = true;
+    }
+    std::thread([this] { surface_release_loop(); }).detach();
+    std::thread([this] { placement_loop(); }).detach();
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
     // A context's units hold twice the device's largest buffer.
@@ -459,12 +466,13 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
-    perf_.apply_placement();
+    request_placement();
     return true;
   }
 
   // One connection, to its end.
   void serve(int fd) {
+    perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
     Client* client = nullptr;
     auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
@@ -840,7 +848,7 @@ class Host {
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
-      perf_.apply_placement();
+      request_placement();
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
@@ -1204,6 +1212,7 @@ class Host {
     }
     if (!had) return;
     surface_let_go_all(c);
+    drain_surface_releases(c.context);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1568,7 +1577,7 @@ class Host {
             queues_changed_.notify_all();
           }
         } else {
-          perf_.apply_placement();
+          request_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -2692,10 +2701,90 @@ class Host {
       return;
     }
     b.releasing = true;
+    const uint32_t context = c.context;
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
     hold.unlock();
-    surface_release(c, surface, offset);
+    enqueue_surface_release(context, surface, offset);
+  }
+
+  // Enqueue a newly unheld surface block for asynchronous RGFX_CMD_BLOCK_RELEASE on gpu-surf-rel
+  // so backboardd / app threads never stall 90-200 ms waiting for cached pixel readback on 4/0x8.
+  void enqueue_surface_release(uint32_t context, uint32_t surface, uint64_t offset) {
+    {
+      std::lock_guard<std::mutex> rel(surface_rel_lock_);
+      if (surface_rel_running_) {
+        surface_rel_queue_.push_back({context, surface, offset});
+        surface_rel_cv_.notify_one();
+        return;
+      }
+    }
+    surface_release(context, surface, offset);
+  }
+
+  void drain_surface_releases(uint32_t context) {
+    std::unique_lock<std::mutex> rel(surface_rel_lock_);
+    surface_rel_done_cv_.wait(rel, [&] {
+      if (surface_rel_inflight_ctx_ == context) return false;
+      return std::none_of(surface_rel_queue_.begin(), surface_rel_queue_.end(),
+                          [&](const PendingSurfaceRelease& j) { return j.context == context; });
+    });
+  }
+
+  void surface_release_loop() {
+    pthread_setname_np(pthread_self(), "gpu-surf-rel");
+    for (;;) {
+      PendingSurfaceRelease job;
+      {
+        std::unique_lock<std::mutex> rel(surface_rel_lock_);
+        surface_rel_cv_.wait(rel, [&] { return !surface_rel_queue_.empty(); });
+        job = surface_rel_queue_.front();
+        surface_rel_queue_.pop_front();
+        surface_rel_inflight_ctx_ = job.context;
+      }
+      {
+        // Serialize behind any in-flight CPU surface_lock download on the same block.
+        std::unique_lock<std::mutex> hold(surface_lock_);
+        for (;;) {
+          auto it = surfaces_.find(job.surface);
+          if (it == surfaces_.end() || it->second.offset != job.offset || !it->second.syncing) break;
+          surface_changed_.wait(hold);
+        }
+      }
+      surface_release(job.context, job.surface, job.offset);
+      {
+        std::lock_guard<std::mutex> rel(surface_rel_lock_);
+        surface_rel_inflight_ctx_ = 0;
+        surface_rel_done_cv_.notify_all();
+      }
+    }
+  }
+
+  void request_placement() {
+    perf_.apply_placement();
+    std::lock_guard<std::mutex> hold(placement_lock_);
+    ++placement_seq_;
+    placement_cv_.notify_one();
+  }
+
+  // Ensures render/translator threads spawned inside a <500 ms QueueCreate burst still receive
+  // nice -8 / P-core placement via one trailing scan 505 ms later.
+  void placement_loop() {
+    pthread_setname_np(pthread_self(), "gpu-perf-scan");
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> hold(placement_lock_);
+        placement_cv_.wait(hold, [&] { return placement_seq_ != seen; });
+        seen = placement_seq_;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(505));
+      {
+        std::lock_guard<std::mutex> hold(placement_lock_);
+        seen = placement_seq_;
+      }
+      perf_.apply_placement();
+    }
   }
 
   // The release of surface `surface`'s block, which nobody holds and which is marked `releasing`.
@@ -2703,10 +2792,10 @@ class Host {
   // the surface's, with the device's copy of the pixels: a lock still makes the pages current, a
   // process may ask for the block again, and surface_gone() keeps the pages from another surface,
   // since the release asked again writes that copy to them.
-  bool surface_release(Client& c, uint32_t surface, uint64_t offset) {
+  bool surface_release(uint32_t context, uint32_t surface, uint64_t offset) {
     RgfxBlockRelease release = {};
     release.header.type = RGFX_CMD_BLOCK_RELEASE;
-    release.context = c.context;
+    release.context = context;
     release.offset = offset;
     release.size = kSurfaceTotal;
     std::vector<uint8_t> reply;
@@ -2754,7 +2843,7 @@ class Host {
       b.releasing = true;
       const uint64_t offset = b.offset;
       hold.unlock();
-      ++(surface_release(c, surface, offset) ? released : kept);
+      ++(surface_release(c.context, surface, offset) ? released : kept);
       hold.lock();
       it = surfaces_.upper_bound(surface);
     }
@@ -3278,6 +3367,22 @@ class Host {
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
+  struct PendingSurfaceRelease {
+    uint32_t context = 0;
+    uint32_t surface = 0;
+    uint64_t offset = 0;
+  };
+  std::mutex surface_rel_lock_;
+  std::condition_variable surface_rel_cv_;
+  std::condition_variable surface_rel_done_cv_;
+  std::deque<PendingSurfaceRelease> surface_rel_queue_;
+  uint32_t surface_rel_inflight_ctx_ = 0;
+  bool surface_rel_running_ = false;
+
+  std::mutex placement_lock_;
+  std::condition_variable placement_cv_;
+  uint64_t placement_seq_ = 0;
+
   GpuPerf perf_{say};
   PeerWatcher peers_;
 };

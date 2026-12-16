@@ -186,7 +186,7 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
-                    if (device == Device.PHONE || device == Device.PAD) {
+                    if (device.ios()) {
                         try {
                             File root = new File(home, "root");
                             if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))
@@ -336,7 +336,7 @@ final class Gpu {
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
         // Keep the iPad's app-capable attempts first. Without Metal the default
         // Mercury wallpaper stays black even when the CPU draws the Home Screen.
-        if (device == Device.PAD)
+        if (device.ipad())
             order.add(new Attempt(Driver.SYSTEM, true, false, Probe.SERVICES));
         return order;
     }
@@ -603,7 +603,8 @@ final class Gpu {
             String saved = prefs.getString(PREF, null);
             if (saved == null) {
                 if (prefs.contains(LEGACY_CAP_60)) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
-                return Device.current(c) == Device.PHONE && isMidRangeSoC() ? HZ60 : AUTO;
+                Device d = Device.current(c);
+                return (d.ipad() || (d == Device.PHONE && isMidRangeSoC())) ? HZ60 : AUTO;
             }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }

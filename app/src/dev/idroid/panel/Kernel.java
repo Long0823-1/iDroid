@@ -79,7 +79,7 @@ final class Kernel {
         if (panelAnswers(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if (current == Device.PHONE && video == null)
+            if (current.ios() && video == null)
                 video = VideoDecoderLink.reattach(home(c));
             return State.RUNNING;
         }
@@ -128,7 +128,7 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean camera = !device.ios() || (!safe && CameraLink.isEnabled(c, device));
         boolean sileo = !safe && device.ios()
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED, SileoBootstrap.isInstalled(root));
         boolean tweaks = !safe && sileo && (panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED, false)
@@ -215,7 +215,7 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.PHONE) {
+        if (device.ios()) {
             video = VideoDecoderLink.forBoot(home, !decoders.isEmpty());
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }

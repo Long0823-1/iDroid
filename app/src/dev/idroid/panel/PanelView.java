@@ -259,6 +259,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         @Override
         public void onScroll(long nanos, int phase, float dy, float dx) {
             if (link != null) link.scroll(nanos, phase, dy, dx);
+            if (!mac && !watch && DisplayLink.LOADED && Build.VERSION.SDK_INT >= 31) {
+                if (phase == TouchpadGestures.PHASE_BEGAN || phase == TouchpadGestures.PHASE_CHANGED) {
+                    if (phase == TouchpadGestures.PHASE_BEGAN) DisplayLink.fling(PanelView.this, false);
+                    if (!saverOn && requestedHz >= 90 && hasWindowFocus())
+                        DisplayLink.drag(PanelView.this, requestedHz);
+                } else if (phase == TouchpadGestures.PHASE_ENDED) {
+                    DisplayLink.fling(PanelView.this, true);
+                } else if (phase == TouchpadGestures.PHASE_CANCELLED) {
+                    DisplayLink.fling(PanelView.this, false);
+                }
+            }
         }
 
         @Override

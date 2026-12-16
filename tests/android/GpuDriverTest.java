@@ -43,6 +43,9 @@ public class GpuDriverTest {
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
         checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        List<Gpu.Attempt> pro12 = Gpu.attempts(Device.IPAD_PRO_12_9, system, true, false);
+        if (pro12.size() != 3) throw new AssertionError("iPad Pro 12.9 with adapter");
+        checkAttempt(pro12.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
     }

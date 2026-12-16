@@ -724,6 +724,8 @@ public final class MainActivity extends Activity {
     }
 
     private void openCameraLink() {
+        Device d = Device.current(this);
+        if (d.ios() && !CameraLink.isEnabled(this, d)) return;
         if (camera != null) { camera.resume(); return; }
         try { camera = new CameraLink(this); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }

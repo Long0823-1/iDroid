@@ -533,6 +533,16 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
           "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
           "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
           "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+          "/System/Library/Frameworks/Security.framework/XPCServices/TrustedPeersHelper.xpc/TrustedPeersHelper",
+          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd",
+          "/System/Library/CoreServices/FollowUpUI.app/FollowUpUI",
+          "/System/Library/PrivateFrameworks/AppleAccountUI.framework/PlugIns/AAUIFollowUpExtension.appex/AAUIFollowUpExtension",
+          "/System/Library/PrivateFrameworks/AuthKitUI.framework/PlugIns/AKFollowUpExtension.appex/AKFollowUpExtension",
+          "/System/Library/PrivateFrameworks/CoreCDPUI.framework/PlugIns/CDPFollowUpExtension.appex/CDPFollowUpExtension",
+          "/System/Library/PrivateFrameworks/iCloudNotification.framework/ind",
+          "/usr/libexec/appleidsetupd",
+          "/usr/libexec/findmydeviced",
+          "/System/Library/PrivateFrameworks/FamilyCircle.framework/familycircled",
       };
       for (const char* t : kTargets) {
         if (strcmp(p, t) == 0) return true;

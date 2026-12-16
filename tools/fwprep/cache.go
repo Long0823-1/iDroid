@@ -421,8 +421,8 @@ const (
 	insnRet        = 0xD65F03C0
 	insnRetaa      = 0xD65F0BFF
 	insnRetab      = 0xD65F0FFF
-	insnPaciasppc  = 0xDAC1A3FE
-	insnPacibsppc  = 0xDAC1A7FE
+	pauthLrUnaryMask = 0xFFFFE3FF
+	pauthLrUnary     = 0xDAC1A3FE // PACI{A,B}SPPC, PACNBI{A,B}SPPC, {PAC,AUT}I{A,B}171615
 	autSppcMask    = 0xFFC0001F
 	autSppc        = 0xF380001F // AUTIASPP{C} / AUTIBSPPC #imm16
 	autSppcrMask   = 0xFFFFFBE0
@@ -541,7 +541,7 @@ func plainPauth(w uint32) uint32 {
 	case w&pacAutMask == pacAut,
 		w&pacAutMask == pacAutZero && (w>>5)&0x1F == 0x1F,
 		w&xpacdMask == xpacd,
-		w == insnPaciasppc || w == insnPacibsppc,
+		w&pauthLrUnaryMask == pauthLrUnary,
 		w&autSppcMask == autSppc,
 		w&autSppcrMask == autSppcr:
 		return insnNop

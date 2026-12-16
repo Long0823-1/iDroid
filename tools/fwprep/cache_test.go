@@ -48,6 +48,8 @@ var pauthCases = []struct {
 	{"pacibsp: a hint, left", 0xD503237F, 0},
 	{"pacibsppc", 0xDAC1A7FE, insnNop},
 	{"paciasppc", 0xDAC1A3FE, insnNop},
+	{"pacia171615", 0xDAC1ABFE, insnNop},
+	{"autib171615", 0xDAC1BFFE, insnNop},
 	{"autibsppc #-0xc8", 0xF3A0065F, insnNop},
 	{"autiasppc #-0x10", 0xF380009F, insnNop},
 	{"retabsppc #-0x58", 0x552002DF, 0xD65F03C0},

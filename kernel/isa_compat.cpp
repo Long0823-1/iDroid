@@ -301,7 +301,7 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 // used throughout arm64e_x1 (A20 Pro / iPhone Duo) binaries. Address keys are disabled in
 // the guest, so signing/authentication is a no-op and authenticated returns jump to X30.
 bool pauth_lr(mcontext_t& m, uint32_t insn) {
-  if (insn == 0xdac1a3feu || insn == 0xdac1a7feu ||
+  if ((insn & 0xffffe3ffu) == 0xdac1a3feu ||
       (insn & 0xffc0001fu) == 0xf380001fu ||
       (insn & 0xfffffbe0u) == 0xdac193e0u) {
     m.pc += 4;

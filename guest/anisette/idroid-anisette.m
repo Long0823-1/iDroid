@@ -1530,8 +1530,12 @@ static void runGetPhoto401Probe(NSURLRequest *origReq) {
   });
 }
 
+static NSInteger gFamily404Streak = 0;
+static NSInteger gGsa503Streak = 0;
+
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
+  NSTimeInterval backoffSec = 0;
   if (task) {
     NSString *tkey = taskKeyFor(session, task);
     NSString *u = nil;
@@ -1558,11 +1562,49 @@ static void hooked_dynDelegateComplete(
       if (sc == 401 && [u containsString:@"/setup/account/getPhoto"]) {
         runGetPhoto401Probe(task.currentRequest ?: task.originalRequest);
       }
+      // Prevent tight retry storms (e.g. familycircled looping on 404 getFamilyDetails and
+      // hammering akd/GsService2 multiple times per second until Apple throttles with 503).
+      if ([u containsString:@"/setup/familykit/getFamilyDetails"]) {
+        [gRespLock lock];
+        if (sc == 404) {
+          gFamily404Streak++;
+          if (gFamily404Streak >= 2) backoffSec = 30.0;
+        } else if (sc >= 200 && sc < 300) {
+          gFamily404Streak = 0;
+        }
+        [gRespLock unlock];
+      } else if (gIsProvider && [u containsString:@"/grandslam/GsService2"]) {
+        [gRespLock lock];
+        if (sc == 503) {
+          gGsa503Streak++;
+          if (gGsa503Streak >= 2) backoffSec = 10.0;
+        } else if (sc >= 200 && sc < 300) {
+          gGsa503Streak = 0;
+        }
+        [gRespLock unlock];
+      }
     }
   }
   NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];
   IMP orig = v ? (IMP)v.pointerValue : NULL;
-  if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, error);
+  if (!orig) return;
+  if (backoffSec > 0) {
+    alog(@"backoff %.0fs before retry completion in %@", backoffSec, gProcName ?: @"?");
+    NSOperationQueue *q = session.delegateQueue;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(backoffSec * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                     void (^invoke)(void) = ^{
+                       ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, error);
+                     };
+                     if (q) {
+                       [q addOperationWithBlock:invoke];
+                     } else {
+                       invoke();
+                     }
+                   });
+    return;
+  }
+  ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, error);
 }
 
 static void hooked_dynDelegateChallenge(

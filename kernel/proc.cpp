@@ -485,6 +485,27 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
+  {
+    auto host_exists = [](const char* gp) -> bool {
+      char hp[path::kMax];
+      return path::resolve(gp, true, hp) == 0 && access(hp, R_OK) == 0;
+    };
+    const bool sileo_active = g_sileo_enabled || host_exists("/private/var/idroid/sileo-enabled");
+    if (sileo_active &&
+        (!strncmp(path_buf, "/var/jb/", 8) || !strncmp(path_buf, "/private/var/jb/", 16)) &&
+        strcmp(path_buf, "/var/jb/usr/bin/login") != 0 &&
+        strcmp(path_buf, "/private/var/jb/usr/bin/login") != 0) {
+      char hp[path::kMax];
+      struct stat st;
+      const char* base = strrchr(path_buf, '/');
+      bool known_setuid = base && (strcmp(base + 1, "su") == 0 || strcmp(base + 1, "sudo") == 0);
+      if (known_setuid || (path::resolve(path_buf, true, hp) == 0 && stat(hp, &st) == 0 &&
+                           (st.st_mode & S_ISUID))) {
+        shm::Hold h(g->lock);
+        self().cred.euid = self().cred.svuid = 0;
+      }
+    }
+  }
   set_comm(self(), path_buf);
   hold_image(path_buf);
   if (strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
@@ -1240,17 +1261,35 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  char hpath[path::kMax];
+  char resolved_guest[path::kMax];
+  const char* gpath = reinterpret_cast<const char*>(a[1]);
+  bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
     const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
     short psa_flags = 0;
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
-    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+    if (!(psa_flags & 0x40)) {
+      // Sileo opt-in only: allow container apps (e.g. NewTerm / Filza terminal) to
+      // posix_spawn jailbreak binaries under /var/jb while keeping fork() denied.
+      char marker[path::kMax];
+      const bool sileo_active = g_sileo_enabled ||
+          (path::resolve("/private/var/idroid/sileo-enabled", true, marker) == 0 &&
+           access(marker, R_OK) == 0);
+      bool jb_spawn = false;
+      if (sileo_active && path::resolve(gpath, true, hpath, resolved_guest) == 0) {
+        resolved = true;
+        jb_spawn = !strncmp(resolved_guest, "/var/jb/", 8) ||
+                   !strncmp(resolved_guest, "/private/var/jb/", 16);
+      }
+      if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
+    }
   }
-  char hpath[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (!resolved) {
+    if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;

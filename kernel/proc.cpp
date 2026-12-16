@@ -21,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -127,6 +128,8 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int64_t start_sec;              // wall-clock time when this process started (p_starttime / pbi_start_tvsec)
+  int32_t start_usec;             // microseconds part of start_sec
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
@@ -361,6 +364,15 @@ void* shared_slot(const char* name, size_t size) {
   return nullptr;
 }
 
+void set_start_time(Proc& p) {
+  p.start_abstime = commpage::absolute_time();
+  struct timeval tv{};
+  if (gettimeofday(&tv, nullptr) == 0) {
+    p.start_sec = static_cast<int64_t>(tv.tv_sec);
+    p.start_usec = static_cast<int32_t>(tv.tv_usec);
+  }
+}
+
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
@@ -381,7 +393,7 @@ void init_first(int32_t pid) {
   snprintf(p.cwd, sizeof p.cwd, "/");
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
-  p.start_abstime = commpage::absolute_time();
+  set_start_time(p);
   g_self = 0;
 }
 
@@ -920,7 +932,7 @@ int32_t register_host_child(int32_t host_pid) {
   p.cred = self().cred;
   p.persona = self().persona;
   p.asid = self().asid ? self().asid : 100000;
-  p.start_abstime = commpage::absolute_time();
+  set_start_time(p);
   p.task = -1;
   p.image.fd = -1;
   return pid;
@@ -1457,7 +1469,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.asid = self().asid ? self().asid : 100000;
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
-    p.start_abstime = commpage::absolute_time();
+    set_start_time(p);
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
@@ -1668,7 +1680,7 @@ trap::Sys fork() {
     p.asid = self().asid ? self().asid : 100000;
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
-    p.start_abstime = commpage::absolute_time();
+    set_start_time(p);
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
@@ -2519,6 +2531,8 @@ bool info_of_pid(int32_t pid, Info* out) {
   memcpy(out->comm, p->comm, sizeof out->comm);
   out->ppid = p->ppid;
   out->cred = p->cred;
+  out->start_sec = p->start_sec;
+  out->start_usec = p->start_usec;
   out->exited = p->exited;
   return true;
 }

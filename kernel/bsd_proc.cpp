@@ -41,8 +41,6 @@ const char* exe_name(const char* path) {
   return s ? s + 1 : path;
 }
 
-time_t g_start = time(nullptr);
-
 }  // namespace
 
 // Darwin sys/proc_info.h, proc_taskinfo. Linux /proc/PID/stat fields 14,
@@ -236,10 +234,17 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         memcpy(b, v, 48);
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-        uint32_t pgid = static_cast<uint32_t>(self);
+        uint32_t pgid = proc::pgid_of(self);
         memcpy(b + 100, &pgid, 4);
-        uint64_t start = static_cast<uint64_t>(g_start);
-        memcpy(b + 120, &start, 8);
+        proc::Info info{};
+        uint64_t start_sec = 0;
+        uint64_t start_usec = 0;
+        if (proc::info_of_pid(pid, &info)) {
+          start_sec = static_cast<uint64_t>(info.start_sec);
+          start_usec = static_cast<uint64_t>(info.start_usec);
+        }
+        memcpy(b + 120, &start_sec, 8);
+        memcpy(b + 128, &start_usec, 8);
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};

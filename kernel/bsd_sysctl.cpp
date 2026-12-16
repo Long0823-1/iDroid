@@ -470,6 +470,9 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     }
     uint8_t b[kSize] = {};
     auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+    // kp_proc.p_un.__p_starttime: struct timeval { int64_t tv_sec; int32_t tv_usec; }
+    memcpy(b + 0, &info.start_sec, sizeof info.start_sec);
+    memcpy(b + 8, &info.start_usec, sizeof info.start_usec);
     put(32, 0x4);                   // p_flag: P_LP64
     b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
     put(40, static_cast<uint32_t>(pid));

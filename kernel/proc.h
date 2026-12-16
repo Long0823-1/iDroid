@@ -212,6 +212,8 @@ struct Info {
   char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
   Cred cred;
+  int64_t start_sec;
+  int32_t start_usec;
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);

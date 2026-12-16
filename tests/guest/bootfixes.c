@@ -965,6 +965,47 @@ int main(int argc, char** argv) {
     bad += !ok;
   }
 
+  // Process start time via sysctl(KERN_PROC_PID) and proc_pidinfo(PROC_PIDTBSDINFO).
+  // Must be populated with the process's wall-clock start time (not epoch 0).
+  {
+    int ok = 1;
+    struct timeval now = {};
+    gettimeofday(&now, NULL);
+    int mib[4] = {1 /* CTL_KERN */, 14 /* KERN_PROC */, 1 /* KERN_PROC_PID */, getpid()};
+    uint8_t kp[648];
+    memset(kp, 0, sizeof kp);
+    size_t kplen = sizeof kp;
+    if (sysctl(mib, 4, kp, &kplen, NULL, 0) != 0 || kplen != sizeof kp) {
+      ok = 0;
+    } else {
+      int64_t kp_sec = 0;
+      int32_t kp_usec = 0;
+      memcpy(&kp_sec, kp + 0, sizeof kp_sec);
+      memcpy(&kp_usec, kp + 8, sizeof kp_usec);
+      int64_t delta = (int64_t)now.tv_sec - kp_sec;
+      if (kp_sec <= 1700000000LL || delta < -60 || delta > 600 ||
+          kp_usec < 0 || kp_usec >= 1000000) {
+        ok = 0;
+      }
+      uint8_t bsd[136];
+      memset(bsd, 0, sizeof bsd);
+      int r = __proc_info(2 /* PROC_INFO_CALL_PIDINFO */, getpid(), 3 /* PROC_PIDTBSDINFO */,
+                          0, bsd, sizeof bsd);
+      if (r != (int)sizeof bsd) {
+        ok = 0;
+      } else {
+        uint64_t bsd_sec = 0, bsd_usec = 0;
+        memcpy(&bsd_sec, bsd + 120, sizeof bsd_sec);
+        memcpy(&bsd_usec, bsd + 128, sizeof bsd_usec);
+        if ((int64_t)bsd_sec != kp_sec || (int32_t)bsd_usec != kp_usec) {
+          ok = 0;
+        }
+      }
+    }
+    printf("proc-start-time: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

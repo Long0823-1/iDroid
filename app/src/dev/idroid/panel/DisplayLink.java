@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.view.Display;
 import android.view.Surface;
@@ -136,6 +137,14 @@ final class DisplayLink {
         long period = d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate()));
         setPacing(period, 1_250_000_000L, false);
     }
+
+    /** Latest native-resolution guest frame buffer (caller must close), or null if unavailable. */
+    static HardwareBuffer captureNative(int[] outMeta) {
+        if (!LOADED || Build.VERSION.SDK_INT < 29) return null;
+        return captureBufferNative(outMeta);
+    }
+
+    private static native HardwareBuffer captureBufferNative(int[] outMeta);
 
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 

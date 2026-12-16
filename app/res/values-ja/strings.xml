@@ -345,6 +345,13 @@
     <string name="running_notification_text">起動中です</string>
     <string name="running_notification_stop">停止</string>
     <string name="running_notification_respring">リスプリング</string>
+    <string name="running_notification_screenshot">スクショ</string>
+    <string name="screenshot_channel">スクリーンショット</string>
+    <string name="screenshot_saved_title">スクリーンショットを保存しました</string>
+    <string name="screenshot_saved_body">Pictures/iDroid に保存 (%1$d × %2$d)</string>
+    <string name="screenshot_saved">スクショを保存しました (%1$d × %2$d)</string>
+    <string name="screenshot_no_frame">キャプチャ可能な画面がありません</string>
+    <string name="screenshot_failed">スクリーンショットの保存に失敗しました</string>
     <string name="safemode_channel">セーフモード通知</string>
     <string name="safemode_title">セーフモードで起動しました</string>
     <string name="safemode_body_culprit">SpringBoard が Tweak 有効状態で繰り返しクラッシュしたため、一時的に Tweak を無効化して起動しました。\n\n原因とみられる Tweak: %1$s\n\nSileo からこの Tweak を削除してリスプリングしてください。</string>

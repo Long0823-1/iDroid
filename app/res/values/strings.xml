@@ -338,6 +338,13 @@
     <string name="running_notification_text">Running</string>
     <string name="running_notification_stop">Stop</string>
     <string name="running_notification_respring">Respring</string>
+    <string name="running_notification_screenshot">Screenshot</string>
+    <string name="screenshot_channel">Screenshots</string>
+    <string name="screenshot_saved_title">Screenshot saved</string>
+    <string name="screenshot_saved_body">Saved to Pictures/iDroid (%1$d × %2$d)</string>
+    <string name="screenshot_saved">Screenshot saved (%1$d × %2$d)</string>
+    <string name="screenshot_no_frame">No frame available to capture</string>
+    <string name="screenshot_failed">Failed to save screenshot</string>
 
     <!-- Automatic SpringBoard Safe Mode notice (SafeModeNotice). -->
     <string name="safemode_channel">Safe Mode alerts</string>

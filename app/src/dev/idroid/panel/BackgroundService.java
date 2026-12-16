@@ -56,12 +56,19 @@ public final class BackgroundService extends Service {
         PendingIntent stop = PendingIntent.getBroadcast(this, 1,
                 new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent screenshot = PendingIntent.getBroadcast(this, 3,
+                new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_SCREENSHOT),
+                PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder nb = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
                 .setContentText(getString(R.string.running_text))
                 .setContentIntent(open)
-                .setOngoing(true);
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                        getString(R.string.running_notification_screenshot),
+                        screenshot).build());
         if (device.ios()) {
             PendingIntent respring = PendingIntent.getBroadcast(this, 2,
                     new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),

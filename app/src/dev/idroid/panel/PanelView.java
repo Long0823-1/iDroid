@@ -149,6 +149,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
+    private static volatile PanelView activeInstance;
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
@@ -382,6 +383,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        activeInstance = this;
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
             refreshPixelPerfect(phoneDisplayPrefs);
@@ -402,7 +404,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
+        if (activeInstance == this) activeInstance = null;
         super.onDetachedFromWindow();
+    }
+
+    /** Copies the current CPU-rendered native frame (oriented), or null when GPU rendering is active. */
+    static Bitmap captureCpuFrame() {
+        PanelView view = activeInstance;
+        if (view == null) return null;
+        Bitmap copy;
+        int q;
+        synchronized (view.lock) {
+            if (view.frame == null || view.frame.isRecycled()) return null;
+            copy = view.frame.copy(Bitmap.Config.ARGB_8888, false);
+            q = view.quarterTurns & 3;
+        }
+        if (copy == null) return null;
+        if (q == 0) return copy;
+        Matrix m = new Matrix();
+        m.postRotate(q == 1 ? 270f : (q == 2 ? 180f : 90f));
+        Bitmap rotated = Bitmap.createBitmap(copy, 0, 0, copy.getWidth(), copy.getHeight(), m, false);
+        if (rotated != copy) copy.recycle();
+        return rotated;
     }
 
     /** What the screen says while there is no picture. */

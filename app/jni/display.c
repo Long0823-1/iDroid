@@ -11,6 +11,7 @@
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
@@ -67,6 +68,7 @@ static int g_parent_owned;           // g_parent is ours (a window host layer), 
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
+static int g_quarter_turns;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
@@ -80,6 +82,8 @@ static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
+static AHardwareBuffer* g_last_buffer;         // most recent presented frame, for native screenshots
+static uint32_t g_last_width, g_last_height;
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
@@ -591,6 +595,12 @@ static void forget_buffers(void) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
   }
+  if (g_last_buffer) {
+    AHardwareBuffer_release(g_last_buffer);
+    g_last_buffer = NULL;
+  }
+  g_last_width = 0;
+  g_last_height = 0;
 }
 
 static void serve(int fd) {
@@ -680,6 +690,15 @@ static void serve(int fd) {
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
+      if (b && b->buffer) {
+        if (g_last_buffer != b->buffer) {
+          if (g_last_buffer) AHardwareBuffer_release(g_last_buffer);
+          AHardwareBuffer_acquire(b->buffer);
+          g_last_buffer = b->buffer;
+        }
+        g_last_width = b->width;
+        g_last_height = b->height;
+      }
       int resized = 0;
       if (b && g_layer) ++g_frames;
       if (b && g_layer && !skip) {
@@ -1010,6 +1029,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_quarter_turns = quarter_turns & 3;
   g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
   if (!on) pace(0, 0, 0);
@@ -1190,4 +1210,29 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
   }
   close(fd);
   return answers;
+}
+
+// Returns the latest native-resolution guest AHardwareBuffer wrapped as an Android
+// HardwareBuffer, and fills outMeta with {width, height, quarterTurns}.
+JNIEXPORT jobject JNICALL Java_dev_idroid_panel_DisplayLink_captureBufferNative(JNIEnv* env, jclass cls,
+                                                                                 jintArray out_meta) {
+  (void)cls;
+  AHardwareBuffer* buf = NULL;
+  jint meta[3] = {0, 0, 0};
+  pthread_mutex_lock(&g_lock);
+  if (g_last_buffer && g_last_width > 0 && g_last_height > 0) {
+    AHardwareBuffer_acquire(g_last_buffer);
+    buf = g_last_buffer;
+    meta[0] = (jint)g_last_width;
+    meta[1] = (jint)g_last_height;
+    meta[2] = (jint)g_quarter_turns;
+  }
+  pthread_mutex_unlock(&g_lock);
+  if (!buf) return NULL;
+  if (out_meta && (*env)->GetArrayLength(env, out_meta) >= 3) {
+    (*env)->SetIntArrayRegion(env, out_meta, 0, 3, meta);
+  }
+  jobject hb = AHardwareBuffer_toHardwareBuffer(env, buf);
+  AHardwareBuffer_release(buf);
+  return hb;
 }

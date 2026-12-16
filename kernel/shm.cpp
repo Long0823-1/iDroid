@@ -214,6 +214,10 @@ void Lock::unlock() {
 }
 
 QuiesceGuard::QuiesceGuard() {
+  if (t_lock_depth > 0) {
+    ++t_lock_depth;
+    return;
+  }
   if (!try_enter_lock(gettid())) park_forever();
 }
 

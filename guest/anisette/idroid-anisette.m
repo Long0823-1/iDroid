@@ -344,7 +344,8 @@ static void writeLiveHeaders(NSDictionary<NSString *, NSString *> *hdrs) {
 }
 
 static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefresh, BOOL forceRefresh) {
-  NSDictionary<NSString *, NSString *> *(^readIfFresh)(void) = ^NSDictionary<NSString *, NSString *> *(void) {
+  NSDictionary<NSString *, NSString *> *(^readWithMaxAge)(long long) =
+      ^NSDictionary<NSString *, NSString *> *(long long maxAgeSec) {
     NSData *d = [NSData dataWithContentsOfFile:kLivePath];
     if (!d) return nil;
     id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
@@ -354,17 +355,18 @@ static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefr
                        ? [dict[@"ts"] longLongValue]
                        : 0;
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
-    if (ts == 0 || llabs(now - ts) > 3) return nil;
+    if (ts == 0 || llabs(now - ts) > maxAgeSec) return nil;
     NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
     [dict enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+      (void)stop;
       if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
         out[k] = v;
       }
     }];
     return out[@"X-Apple-I-MD"].length && out[@"X-Apple-I-MD-M"].length ? out : nil;
   };
-  NSDictionary<NSString *, NSString *> *fresh = forceRefresh ? nil : readIfFresh();
-  if (fresh || !allowRefresh) return fresh;
+  NSDictionary<NSString *, NSString *> *fresh = forceRefresh ? nil : readWithMaxAge(20);
+  if (fresh || !allowRefresh) return fresh ?: readWithMaxAge(45);
   // Trigger akd via AuthKit's public XPC client to mint a fresh live header tuple.
   Class ctrlCls = NSClassFromString(@"AKAnisetteProvisioningController");
   if (ctrlCls) {
@@ -373,10 +375,10 @@ static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefr
     if (ctrl && [ctrl respondsToSelector:sel]) {
       NSError *err = nil;
       (void)((id (*)(id, SEL, NSError **))objc_msgSend)(ctrl, sel, &err);
-      fresh = readIfFresh();
+      fresh = readWithMaxAge(20);
     }
   }
-  return fresh;
+  return fresh ?: readWithMaxAge(45);
 }
 
 static void savePersistedV3State(NSDictionary *state) {
@@ -824,10 +826,6 @@ static NSLock *gRespLock = nil;
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBodies = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gTaskStatus = nil;
 static NSMutableDictionary<NSString *, NSString *> *gTaskURLs = nil;
-static NSURL *gLastGetPhotoURL = nil;
-static NSDictionary<NSString *, NSString *> *gLastGetPhotoOrigHdrs = nil;
-static NSDictionary<NSString *, NSString *> *gLastGetPhotoAlignedHdrs = nil;
-static NSTimeInterval gLastGetPhotoProbeAt = 0;
 
 static NSString *taskKeyFor(NSURLSession *session, NSURLSessionTask *task) {
   return [NSString stringWithFormat:@"%p:%lu", (__bridge void *)session,
@@ -896,142 +894,6 @@ static NSString *shortHashHex4(NSString *s) {
   uint8_t digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
   return [NSString stringWithFormat:@"%02x%02x%02x%02x", digest[0], digest[1], digest[2], digest[3]];
-}
-
-static void runGetPhoto401Ablation(void) {
-  NSURL *url = nil;
-  NSDictionary<NSString *, NSString *> *origHdrs = nil;
-  NSDictionary<NSString *, NSString *> *alignedHdrs = nil;
-  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-  [gRespLock lock];
-  if (gLastGetPhotoURL && gLastGetPhotoAlignedHdrs && (now - gLastGetPhotoProbeAt) > 15.0) {
-    gLastGetPhotoProbeAt = now;
-    url = gLastGetPhotoURL;
-    origHdrs = gLastGetPhotoOrigHdrs;
-    alignedHdrs = gLastGetPhotoAlignedHdrs;
-  }
-  [gRespLock unlock];
-  if (!url || !alignedHdrs) return;
-
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-    @autoreleasepool {
-      // Log safe structural info of orig vs aligned (no secrets).
-      NSString *origCI = headerValueCI(origHdrs, @"X-MMe-Client-Info") ?: @"-";
-      NSString *origLU = headerValueCI(origHdrs, @"X-Apple-I-MD-LU") ?: @"";
-      NSString *alignedLU = headerValueCI(alignedHdrs, @"X-Apple-I-MD-LU") ?: @"";
-      NSString *origMD = headerValueCI(origHdrs, @"X-Apple-I-MD") ?: @"";
-      NSString *alignedMD = headerValueCI(alignedHdrs, @"X-Apple-I-MD") ?: @"";
-      alog(@"getPhoto-probe: start origCI=%@ origMD=%@ alignedMD=%@ origLULen=%lu sameLU=%d",
-           origCI, shortHashHex4(origMD), shortHashHex4(alignedMD),
-           (unsigned long)origLU.length, (int)[origLU isEqualToString:alignedLU]);
-
-      // Extract rhs from Basic auth safely in memory only (never log it).
-      NSString *authHdr = headerValueCI(alignedHdrs, @"Authorization");
-      NSString *rhsSecret = nil;
-      if (authHdr.length > 6 && [[authHdr substringToIndex:6] caseInsensitiveCompare:@"Basic "] == NSOrderedSame) {
-        NSData *dec = [[NSData alloc] initWithBase64EncodedString:[authHdr substringFromIndex:6] options:0];
-        NSString *s = dec.length ? [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding] : nil;
-        NSRange col = s ? [s rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
-        if (col.location != NSNotFound) {
-          rhsSecret = [s substringFromIndex:col.location + 1];
-          BOOL hasTilde = [rhsSecret containsString:@"~"];
-          BOOL hasSlash = [rhsSecret containsString:@"/"];
-          BOOL hasPlus = [rhsSecret containsString:@"+"];
-          BOOL hasDot = [rhsSecret containsString:@"."];
-          BOOL hasSpace = [rhsSecret containsString:@" "];
-          alog(@"getPhoto-probe: rhsShape len=%lu tilde=%d slash=%d plus=%d dot=%d space=%d",
-               (unsigned long)rhsSecret.length, (int)hasTilde, (int)hasSlash,
-               (int)hasPlus, (int)hasDot, (int)hasSpace);
-        }
-      }
-
-      NSString *devID = headerValueCI(alignedHdrs, @"X-Mme-Device-Id") ?: @"";
-      NSString *adsid = headerValueCI(alignedHdrs, @"X-Apple-ADSID") ?: @"";
-      NSMutableArray<NSDictionary *> *variants = [NSMutableArray array];
-
-      if (origHdrs.count > 0) {
-        [variants addObject:@{@"name" : @"orig", @"hdrs" : origHdrs}];
-      }
-      {
-        NSMutableDictionary *h = [alignedHdrs mutableCopy];
-        if (origCI.length && ![origCI isEqualToString:@"-"]) h[@"X-MMe-Client-Info"] = origCI;
-        [variants addObject:@{@"name" : @"origCI", @"hdrs" : h}];
-      }
-      {
-        NSMutableDictionary *h = [alignedHdrs mutableCopy];
-        h[@"X-MMe-Client-Info"] =
-            @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AppleAccount/1.0 (com.apple.systempreferences/14.0)>";
-        h[@"User-Agent"] = @"iOS Mac 16G29 MAC Setup Assistant";
-        [variants addObject:@{@"name" : @"macCI_UA", @"hdrs" : h}];
-      }
-      {
-        NSMutableDictionary *h = [alignedHdrs mutableCopy];
-        if (origLU.length) {
-          h[@"X-Apple-I-MD-LU"] = origLU;
-        } else {
-          [h removeObjectForKey:@"X-Apple-I-MD-LU"];
-        }
-        [variants addObject:@{@"name" : @"origLU", @"hdrs" : h}];
-      }
-      if (devID.length > 0) {
-        NSMutableDictionary *h = [alignedHdrs mutableCopy];
-        NSData *dd = [devID.uppercaseString dataUsingEncoding:NSUTF8StringEncoding];
-        h[@"X-Apple-I-MD-LU"] = [dd base64EncodedStringWithOptions:0];
-        [variants addObject:@{@"name" : @"b64LU", @"hdrs" : h}];
-      }
-      {
-        NSMutableDictionary *h = [NSMutableDictionary dictionary];
-        if (authHdr.length) h[@"Authorization"] = authHdr;
-        if (adsid.length) h[@"X-Apple-ADSID"] = adsid;
-        if (origCI.length && ![origCI isEqualToString:@"-"]) h[@"X-MMe-Client-Info"] = origCI;
-        [variants addObject:@{@"name" : @"noAnisette", @"hdrs" : h}];
-      }
-      if (adsid.length > 0 && rhsSecret.length > 0) {
-        NSString *pair = [NSString stringWithFormat:@"%@:%@", adsid, rhsSecret];
-        NSString *b64 = [[pair dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
-        NSMutableDictionary *h1 = [alignedHdrs mutableCopy];
-        h1[@"Authorization"] = [@"Basic " stringByAppendingString:b64];
-        [variants addObject:@{@"name" : @"altdsidBasic", @"hdrs" : h1}];
-
-        NSMutableDictionary *h2 = [alignedHdrs mutableCopy];
-        [h2 removeObjectForKey:@"Authorization"];
-        h2[@"X-Apple-GS-Token"] = b64;
-        [variants addObject:@{@"name" : @"gsToken", @"hdrs" : h2}];
-      }
-
-      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-      cfg.timeoutIntervalForRequest = 10.0;
-      cfg.timeoutIntervalForResource = 15.0;
-      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-      dispatch_group_t grp = dispatch_group_create();
-      for (NSDictionary *v in variants) {
-        NSString *vname = v[@"name"];
-        NSDictionary<NSString *, NSString *> *vh = v[@"hdrs"];
-        NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
-        r.HTTPMethod = @"GET";
-        for (NSString *k in vh) [r setValue:vh[k] forHTTPHeaderField:k];
-        dispatch_group_enter(grp);
-        void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-          NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]]
-                             ? [(NSHTTPURLResponse *)resp statusCode]
-                             : 0;
-          NSString *rc = [resp isKindOfClass:[NSHTTPURLResponse class]]
-                             ? headerValueCI((NSDictionary<NSString *, NSString *> *)[(NSHTTPURLResponse *)resp allHeaderFields], @"x-apple-reason-code")
-                             : nil;
-          alog(@"getPhoto-probe [%@]: status=%ld len=%lu reason=%@ err=%@",
-               vname, (long)sc, (unsigned long)data.length, rc ?: @"-", err.localizedDescription ?: @"-");
-          dispatch_group_leave(grp);
-        };
-        NSURLSessionDataTask *t = gOrigDataTaskWithReqComp
-                                      ? ((id (*)(id, SEL, id, id))gOrigDataTaskWithReqComp)(
-                                            sess, @selector(dataTaskWithRequest:completionHandler:), r, cb)
-                                      : [sess dataTaskWithRequest:r completionHandler:cb];
-        [t resume];
-      }
-      dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-      [sess finishTasksAndInvalidate];
-    }
-  });
 }
 
 static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSData *body, NSError *err) {
@@ -1175,7 +1037,9 @@ static NSUInteger replaceDeviceIDInPlist(id obj, NSString *origDev, NSString *de
 static BOOL requestHasAnisetteHeader(NSDictionary<NSString *, NSString *> *hdrs) {
   for (NSString *k in hdrs) {
     if ([k caseInsensitiveCompare:@"X-Apple-I-MD-M"] == NSOrderedSame ||
-        [k caseInsensitiveCompare:@"X-Apple-I-MD"] == NSOrderedSame) {
+        [k caseInsensitiveCompare:@"X-Apple-I-MD"] == NSOrderedSame ||
+        [k caseInsensitiveCompare:@"X-Apple-MD-M"] == NSOrderedSame ||
+        [k caseInsensitiveCompare:@"X-Apple-MD"] == NSOrderedSame) {
       return YES;
     }
   }
@@ -1260,8 +1124,19 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     }
   }
 
-  if (md) [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
-  if (mdm) [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
+  NSString *alignHost = mreq.URL.host.lowercaseString ?: @"";
+  if (md) {
+    [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
+    if (headerValueCI(reqHdrs, @"X-Apple-MD") != nil || [alignHost containsString:@"setup.icloud.com"]) {
+      [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
+    }
+  }
+  if (mdm) {
+    [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
+    if (headerValueCI(reqHdrs, @"X-Apple-MD-M") != nil || [alignHost containsString:@"setup.icloud.com"]) {
+      [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
+    }
+  }
   if (rinfo && (gIsProvider || hasAnisette || md != nil || headerValueCI(reqHdrs, @"X-Apple-I-MD-RINFO"))) {
     [mreq setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
   }
@@ -1489,16 +1364,6 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   }
   NSMutableURLRequest *mreq = [req mutableCopy];
   alignMutableURLRequestInPlace(mreq);
-  if ([req.URL.path containsString:@"/setup/account/getPhoto"] &&
-      headerValueCI(reqHdrs, @"Authorization") != nil &&
-      !(curDev.length && expectedDev.length &&
-        [curDev caseInsensitiveCompare:expectedDev] == NSOrderedSame)) {
-    [gRespLock lock];
-    gLastGetPhotoURL = [req.URL copy];
-    gLastGetPhotoOrigHdrs = [reqHdrs copy];
-    gLastGetPhotoAlignedHdrs = [mreq.allHTTPHeaderFields copy];
-    [gRespLock unlock];
-  }
   return mreq;
 }
 
@@ -1591,9 +1456,6 @@ static void hooked_dynDelegateComplete(
         logRedactedErrorHeaders(u, (NSHTTPURLResponse *)task.response);
       }
       logRedactedGSAResponse(u, sc, body, error);
-      if (sc == 401 && [u containsString:@"/setup/account/getPhoto"]) {
-        runGetPhoto401Ablation();
-      }
     }
   }
   NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];
@@ -1716,7 +1578,7 @@ static NSURLSessionDataTask *hooked_dataTaskWithReq(NSURLSession *self, SEL _cmd
     return ((NSURLSessionDataTask *(*)(id, SEL, id))gOrigDataTaskWithReq)(self, _cmd, request);
   }
   NSURLRequest *aligned = alignAnisetteHeaders(request);
-  BOOL track = isGSATrackedURL(aligned.URL) || (aligned.allHTTPHeaderFields[@"X-Apple-I-MD-M"] != nil);
+  BOOL track = isGSATrackedURL(aligned.URL) || requestHasAnisetteHeader(aligned.allHTTPHeaderFields);
   if (track && self.delegate) {
     hookDelegateClassIfNeeded([self.delegate class]);
   }
@@ -1814,6 +1676,145 @@ static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
   if (m) {
     method_setImplementation(m, newImp);
     alog(@"hooked -[%s %s]", class_getName(cls), selName);
+  }
+}
+
+// ---- Swizzled AADeviceProvisioningSession (bypass CoreADI adid -45061 on iCloud setup) ----
+// Verified iPadOS 27.2.1 (24B156) AppleAccount disassembly (0x01a8a74ddc, 0x01a8a8c4c4):
+// -[AADeviceProvisioningSession deviceProvisioningInfo] calls ADIOTPRequest (adid), which
+// fails with -45061 without physical FairPlay whitebox OTP, leaving X-Apple-MD / X-Apple-MD-M
+// empty on AARequest (setup.icloud.com /setup/ws/1/loginDelegates, /validate, /getPhoto).
+
+static BOOL gHookedDeviceProvSession = NO;
+
+static NSDictionary<NSString *, NSString *> *resolveCurrentAnisetteTuple(void) {
+  if (gIsProvider) {
+    return fetchAnisetteHeaders(NO);
+  }
+  NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
+  if (live) return live;
+  NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
+  return meta;
+}
+
+static NSDictionary *hooked_aaDeviceProvisioningInfo(id self, SEL _cmd) {
+  (void)self;
+  (void)_cmd;
+  NSDictionary<NSString *, NSString *> *hdrs = resolveCurrentAnisetteTuple();
+  NSString *md = hdrs[@"X-Apple-I-MD"];
+  NSString *mdm = hdrs[@"X-Apple-I-MD-M"];
+  if (md.length && mdm.length) {
+    return @{@"mid_data" : mdm, @"otp_data" : md};
+  }
+  return nil;
+}
+
+static void applyProvisioningHeadersToMutableRequest(NSMutableURLRequest *req, BOOL sendEmpty) {
+  if (![req isKindOfClass:[NSMutableURLRequest class]]) return;
+  NSDictionary<NSString *, NSString *> *hdrs = resolveCurrentAnisetteTuple();
+  NSString *md = hdrs[@"X-Apple-I-MD"];
+  NSString *mdm = hdrs[@"X-Apple-I-MD-M"];
+  NSString *rinfo = hdrs[@"X-Apple-I-MD-RINFO"] ?: loadPublicMeta()[@"rinfo"];
+  NSString *devID = hdrs[@"X-Mme-Device-Id"] ?: loadPublicMeta()[@"device_id"] ?: deviceUUIDFromSmbios();
+  NSString *lu = hdrs[@"X-Apple-I-MD-LU"] ?: (devID.length ? localUserUUIDHeader(devID) : nil);
+  if (md.length && mdm.length) {
+    [req setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
+    [req setValue:md forHTTPHeaderField:@"X-Apple-MD"];
+    [req setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
+    [req setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
+  } else if (sendEmpty) {
+    [req setValue:@"" forHTTPHeaderField:@"X-Apple-MD-M"];
+    [req setValue:@"" forHTTPHeaderField:@"X-Apple-MD"];
+  }
+  if (rinfo.length) [req setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
+  if (lu.length) [req setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+  if (devID.length) [req setValue:devID forHTTPHeaderField:@"X-Mme-Device-Id"];
+  [req setValue:iso8601NowUTC() forHTTPHeaderField:@"X-Apple-I-Client-Time"];
+}
+
+static void hooked_aaAddProvInfoSendEmpty(id self, SEL _cmd, NSMutableURLRequest *req, BOOL sendEmpty) {
+  (void)self;
+  (void)_cmd;
+  applyProvisioningHeadersToMutableRequest(req, sendEmpty);
+}
+
+static void hooked_aaAddProvInfo(id self, SEL _cmd, NSMutableURLRequest *req) {
+  (void)self;
+  (void)_cmd;
+  applyProvisioningHeadersToMutableRequest(req, NO);
+}
+
+static int hooked_aaProvisionWithServerSyncData(id self, SEL _cmd, NSData *syncData) {
+  (void)self;
+  (void)_cmd;
+  alog(@"AADeviceProvisioningSession provisionDeviceWithServerSyncData: len=%lu -> 0",
+       (unsigned long)syncData.length);
+  return 0;
+}
+
+static int hooked_aaEraseProvisioning(id self, SEL _cmd) {
+  (void)self;
+  (void)_cmd;
+  alog(@"AADeviceProvisioningSession eraseProvisioning -> 0");
+  return 0;
+}
+
+static void installDeviceProvisioningHooksIfPresent(void) {
+  Class provCls = NSClassFromString(@"AADeviceProvisioningSession");
+  if (!provCls) return;
+  [gLock lock];
+  BOOL done = gHookedDeviceProvSession;
+  if (!done) gHookedDeviceProvSession = YES;
+  [gLock unlock];
+  if (done) return;
+
+  Method mInfo = class_getInstanceMethod(provCls, NSSelectorFromString(@"deviceProvisioningInfo"));
+  if (mInfo && method_getNumberOfArguments(mInfo) == 2) {
+    char *rt = method_copyReturnType(mInfo);
+    if (rt && rt[0] == '@') {
+      method_setImplementation(mInfo, (IMP)hooked_aaDeviceProvisioningInfo);
+      alog(@"hooked -[AADeviceProvisioningSession deviceProvisioningInfo]");
+    }
+    free(rt);
+  }
+  Method mAdd2 = class_getInstanceMethod(
+      provCls, NSSelectorFromString(@"addProvisioningInfoToURLRequest:sendEmptyValues:"));
+  if (mAdd2 && method_getNumberOfArguments(mAdd2) == 4) {
+    char *rt = method_copyReturnType(mAdd2);
+    if (rt && rt[0] == 'v') {
+      method_setImplementation(mAdd2, (IMP)hooked_aaAddProvInfoSendEmpty);
+      alog(@"hooked -[AADeviceProvisioningSession addProvisioningInfoToURLRequest:sendEmptyValues:]");
+    }
+    free(rt);
+  }
+  Method mAdd1 = class_getInstanceMethod(
+      provCls, NSSelectorFromString(@"addProvisioningInfoToURLRequest:"));
+  if (mAdd1 && method_getNumberOfArguments(mAdd1) == 3) {
+    char *rt = method_copyReturnType(mAdd1);
+    if (rt && rt[0] == 'v') {
+      method_setImplementation(mAdd1, (IMP)hooked_aaAddProvInfo);
+      alog(@"hooked -[AADeviceProvisioningSession addProvisioningInfoToURLRequest:]");
+    }
+    free(rt);
+  }
+  Method mSync = class_getInstanceMethod(
+      provCls, NSSelectorFromString(@"provisionDeviceWithServerSyncData:"));
+  if (mSync && method_getNumberOfArguments(mSync) == 3) {
+    char *rt = method_copyReturnType(mSync);
+    if (rt && (rt[0] == 'i' || rt[0] == 'q' || rt[0] == 'I' || rt[0] == 'Q')) {
+      method_setImplementation(mSync, (IMP)hooked_aaProvisionWithServerSyncData);
+      alog(@"hooked -[AADeviceProvisioningSession provisionDeviceWithServerSyncData:]");
+    }
+    free(rt);
+  }
+  Method mErase = class_getInstanceMethod(provCls, NSSelectorFromString(@"eraseProvisioning"));
+  if (mErase && method_getNumberOfArguments(mErase) == 2) {
+    char *rt = method_copyReturnType(mErase);
+    if (rt && (rt[0] == 'i' || rt[0] == 'q' || rt[0] == 'I' || rt[0] == 'Q')) {
+      method_setImplementation(mErase, (IMP)hooked_aaEraseProvisioning);
+      alog(@"hooked -[AADeviceProvisioningSession eraseProvisioning]");
+    }
+    free(rt);
   }
 }
 
@@ -2243,6 +2244,16 @@ static void idroid_anisette_init(void) {
         alog(@"hooked -[AKAppleIDServerResourceLoadDelegate signRequestWithCommonHeaders:]");
       }
     }
+
+    installDeviceProvisioningHooksIfPresent();
+    (void)[[NSNotificationCenter defaultCenter]
+        addObserverForName:NSBundleDidLoadNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                  (void)note;
+                  installDeviceProvisioningHooksIfPresent();
+                }];
 
     Class ssCls = NSClassFromString(@"AASigningSession");
     if (ssCls) {

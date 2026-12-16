@@ -20,6 +20,7 @@ PREBUILT_TESTS="
   iokittest
   locktest
   pathtest
+  scalertest
   semtest
   stattest
   threadinfotest
@@ -45,6 +46,7 @@ HOST_TESTS="
   msgtest
   memobjtest
   iokittest
+  scalertest
   signtest
   semtest
   codesigntest
@@ -64,6 +66,8 @@ HOST_TESTS="
   shareabletest
   threadinfotest
   shmtest
+  inocachetest
+  septest
 "
 
 have_prebuilt_tests() {
@@ -123,8 +127,8 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
-           iokit iosurface ipc kevent log memobj mig path proc sem sensors sep shm signals \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+           iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors sep shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
@@ -153,6 +157,7 @@ if [ -x "$CXX" ]; then
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/sep.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
@@ -172,6 +177,8 @@ if [ -x "$CXX" ]; then
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test septest        tests/host/septest.cpp "$OBJ/sep.o" "$OBJ/log.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -270,6 +277,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/septest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/septest.cpp kernel/sep.cpp kernel/log.cpp -o build/host/septest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
@@ -300,6 +312,12 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shmtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
+    -o build/host/inocachetest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

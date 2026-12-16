@@ -4,9 +4,10 @@
 //
 // Provides persistent per-device hardware-style root keys (UID, GID, AppleKeyStore
 // class-key wrapping, and RefKey master seeds) backed by /private/var/idroid/sep.key,
-// clean-room SHA-256 / HMAC-SHA256 / HKDF-SHA256 / AES-256 / RFC 3394 AES Key Wrap,
-// ASN.1 DER keybag state encoding/decoding, and IOKit user-client handlers for
-// AppleKeyStore, AppleSEPManager, com_apple_driver_FairPlayIOKit, and AvpFairPlay.
+// clean-room SHA-256 / HMAC-SHA256 / HKDF-SHA256 / AES-128 & AES-256 (ECB, GCM, RFC 3394
+// Key Wrap) / NIST P-256 (ECDSA, ECDH, RFC 6090 compact points, ECIES), ASN.1 DER
+// AppleKeyStore encoding/decoding, and IOKit user-client handlers for AppleKeyStore,
+// AppleSEPManager, com_apple_driver_FairPlayIOKit, and AvpFairPlay.
 #pragma once
 
 #include <cstdint>
@@ -17,6 +18,9 @@ namespace idroid::sep {
 
 // Initialize persistent virtual SEP keys in shared memory (call once before fork in PID 1).
 void init();
+
+// Deterministic seed injection for host unit tests (septest).
+void init_for_test(const uint8_t seed[64]);
 
 // Returns true for FairPlay / Absinthe / activation daemons whose SEP IOKit/sysctl/csops
 // accesses should be traced for virtual-SEP telemetry.

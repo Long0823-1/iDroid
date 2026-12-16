@@ -36,6 +36,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -194,6 +195,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean connected;
+    private ReadyRedraw readyRedraw;   // guarded by lock: only the current connection's fallback
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
     // Guarded by lock: the frames after iOS's word, how many there were then, how many were last
@@ -231,6 +233,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Active stylus contact forwarded to the current link, and its last normalized position. */
     private int stylusPointerId = -1;
     private float stylusX, stylusY;
+    private boolean stylusHovering;
+    private float stylusHoverX, stylusHoverY;
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
@@ -241,7 +245,43 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean capturedPadHasLast;
     private float capturedPadLastX, capturedPadLastY;
     private boolean capturedPadScrollActive;
+    private boolean capturedPadScrollBegan;
     private float capturedPadScrollX, capturedPadScrollY;
+    private static final int PINCH_SYNTHETIC_0 = -3;
+    private static final int PINCH_SYNTHETIC_1 = -4;
+    private int pinchFinger0 = -1, pinchFinger1 = -1;
+    private float pinchCenterU = 0.5f, pinchCenterV = 0.5f;
+    private boolean pinchZoomOutStart;
+    private final float[] pinchPairScratch = new float[4];
+
+    private final TouchpadGestures touchpadGestures = new TouchpadGestures();
+    private final TouchpadGestures.Sink gestureSink = new TouchpadGestures.Sink() {
+        @Override
+        public void onScroll(long nanos, int phase, float dy, float dx) {
+            if (link != null) link.scroll(nanos, phase, dy, dx);
+            if (!mac && !watch && DisplayLink.LOADED && Build.VERSION.SDK_INT >= 31) {
+                if (phase == TouchpadGestures.PHASE_BEGAN || phase == TouchpadGestures.PHASE_CHANGED) {
+                    if (phase == TouchpadGestures.PHASE_BEGAN) DisplayLink.fling(PanelView.this, false);
+                    if (!saverOn && requestedHz >= 90 && hasWindowFocus())
+                        DisplayLink.drag(PanelView.this, requestedHz);
+                } else if (phase == TouchpadGestures.PHASE_ENDED) {
+                    DisplayLink.fling(PanelView.this, true);
+                } else if (phase == TouchpadGestures.PHASE_CANCELLED) {
+                    DisplayLink.fling(PanelView.this, false);
+                }
+            }
+        }
+
+        @Override
+        public void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale) {
+            if (link == null) return;
+            if (mac) {
+                link.pinch(nanos, phase, scaleDelta);
+            } else {
+                handleIosTrackpadPinch(nanos, phase, cumulativeScale);
+            }
+        }
+    };
     private long padTapDownMs;
     private float padTapStartX, padTapStartY;
     private int padTapMaxPointers;
@@ -906,6 +946,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (stylusPointerId >= 0) {
             link.stylus(now, PanelLink.STYLUS_CANCEL, 0, stylusX, stylusY, 0f, 0f, 0f);
             stylusPointerId = -1;
+        } else if (stylusHovering) {
+            link.stylus(now, PanelLink.STYLUS_HOVER_EXIT, 0, stylusHoverX, stylusHoverY, 0f, 0f, 0f);
+        }
+        stylusHovering = false;
+        touchpadGestures.cancelActive(now, gestureSink);
+        if (capturedPadScrollBegan) {
+            capturedPadScrollBegan = false;
+            capturedPadScrollActive = false;
+            link.scroll(now, PanelLink.PHASE_CANCELLED, 0f, 0f);
         }
         mouseHasLast = false;
         mouseSplashPress = false;
@@ -922,6 +971,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void cancelTouches() {
         long now = SystemClock.uptimeMillis() * 1000000L;
+        touchpadGestures.cancelActive(now, gestureSink);
+        pinchFinger0 = pinchFinger1 = -1;
         cancelContacts(now);
         if (link == null) return;
         mouseHasLast = false;
@@ -929,6 +980,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (mouseButtons != 0) {
             mouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
+        }
+    }
+
+    static final class PerformanceSnapshot {
+        final long linkFrames;
+        final boolean connected, panelOn;
+        final int requestedHz;
+
+        private PerformanceSnapshot(long linkFrames, boolean connected, boolean panelOn, int requestedHz) {
+            this.linkFrames = linkFrames;
+            this.connected = connected;
+            this.panelOn = panelOn;
+            this.requestedHz = requestedHz;
+        }
+    }
+
+    PerformanceSnapshot performanceSnapshot() {
+        synchronized (lock) {
+            return new PerformanceSnapshot(linkFrames, connected, panelOn, requestedHz);
         }
     }
 
@@ -1468,6 +1538,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (cpu) draw();
     }
 
+    private int guestBrightness = -1;  // main thread
+
+    void applyBrightness(Activity a) {
+        WindowBrightness.apply(a, guestBrightness);
+    }
+
+    @Override
+    public void onBrightness(PanelLink source, int percent) {
+        post(() -> {
+            synchronized (lock) {
+                if (link != source) return;
+            }
+            guestBrightness = percent;
+            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+        });
+    }
+
     @Override
     public void onPower(PanelLink source, boolean on, int hz) {
         // A stopped reader may finish a packet after the replacement has sent its state.
@@ -1563,10 +1650,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    // A disconnect can race the reader's postDelayed, or the view can detach before
+    // removeCallbacks. Don't retain the panel; check the connection again on delivery.
+    private static final class ReadyRedraw extends WeakReference<PanelView> implements Runnable {
+        ReadyRedraw(PanelView panel) { super(panel); }
+
+        @Override
+        public void run() {
+            PanelView panel = get();
+            if (panel == null) return;
+            synchronized (panel.lock) {
+                if (panel.readyRedraw != this) return;
+                panel.readyRedraw = null;
+            }
+            panel.draw();
+            panel.keepMoving();
+        }
+    }
+
     @Override
     public void onConnection(PanelLink source, boolean isConnected) {
+        ReadyRedraw previous, next;
         synchronized (lock) {
             if (link != source) return;
+            previous = readyRedraw;
+            next = isConnected ? new ReadyRedraw(this) : null;
+            readyRedraw = next;
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
@@ -1575,16 +1684,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
+        if (!isConnected) onBrightness(source, -1);
+        if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
             synchronized (lock) { q = quarterTurns; }
             source.setDisplayQuarterTurns(q);
-            postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
+            postDelayed(next, readyAtLatest);
         }
         if (!isConnected) {
             DisplayLink.cursorPos(this, 0, 0, 0, 0, 0, 0, false);
             java.util.Arrays.fill(pointerOfFinger, -1);
             stylusPointerId = -1;
+            stylusHovering = false;
+            touchpadGestures.reset();
+            capturedPadScrollActive = false;
+            capturedPadScrollBegan = false;
             mouseHasLast = false;
             mouseCursorAwake = false;
             mouseButtons = 0;
@@ -1799,7 +1914,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
-    private void sendBackTouch(int finger, int phase, float u, float v) {
+    private void sendScreenTouch(long nanos, int finger, int phase, float u, float v) {
         int q;
         synchronized (lock) { q = quarterTurns; }
         float px, py;
@@ -1809,7 +1924,98 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case 3:  px = v;      py = 1f - u; break;
             default: px = u;      py = v;      break;
         }
-        link.touch(0, finger, phase, px, py, false);
+        fingerX[finger] = px;
+        fingerY[finger] = py;
+        link.touch(nanos, finger, phase, px, py, false);
+    }
+
+    private void sendBackTouch(int finger, int phase, float u, float v) {
+        sendScreenTouch(0, finger, phase, u, v);
+    }
+
+    private int reserveHighFinger(int syntheticId) {
+        for (int f = MAX_FINGERS - 1; f >= 0; --f) {
+            if (pointerOfFinger[f] == syntheticId) return f;
+        }
+        for (int f = MAX_FINGERS - 1; f >= 0; --f) {
+            if (pointerOfFinger[f] < 0) {
+                pointerOfFinger[f] = syntheticId;
+                return f;
+            }
+        }
+        return -1;
+    }
+
+    private void releaseIosTrackpadPinch(long nanos, boolean canceled) {
+        int f0 = pinchFinger0, f1 = pinchFinger1;
+        pinchFinger0 = pinchFinger1 = -1;
+        int endPhase = canceled ? PanelLink.CANCEL : PanelLink.UP;
+        if (f0 >= 0 && pointerOfFinger[f0] == PINCH_SYNTHETIC_0) {
+            if (link != null) link.touch(nanos, f0, endPhase, fingerX[f0], fingerY[f0], false);
+            pointerOfFinger[f0] = -1;
+        }
+        if (f1 >= 0 && pointerOfFinger[f1] == PINCH_SYNTHETIC_1) {
+            if (link != null) link.touch(nanos, f1, endPhase, fingerX[f1], fingerY[f1], false);
+            pointerOfFinger[f1] = -1;
+        }
+    }
+
+    /**
+     * Synthesizes a 2-finger direct digitizer pinch centered at the live iPadOS pointer cursor.
+     * UIKitCore's __UIGestureRecognizerShouldEnableTransformEventTouchCompatibility gates
+     * UITransformEvent (IOHIDEventTypeScale) to Mapbox ("MGL"/"MBX") views only, so GoodNotes
+     * and standard UIPinchGestureRecognizer / UIScrollView views require 2 direct finger touches.
+     */
+    private void handleIosTrackpadPinch(long nanos, int phase, float cumulativeScale) {
+        if (!showsIos()) {
+            releaseIosTrackpadPinch(nanos, true);
+            return;
+        }
+        float sw, sh;
+        synchronized (lock) {
+            sw = screen.width() > 0f ? screen.width() : getWidth();
+            sh = screen.height() > 0f ? screen.height() : getHeight();
+        }
+        if (phase == TouchpadGestures.PHASE_BEGAN) {
+            releaseIosTrackpadPinch(nanos, true);
+            int f0 = reserveHighFinger(PINCH_SYNTHETIC_0);
+            int f1 = reserveHighFinger(PINCH_SYNTHETIC_1);
+            if (f0 < 0 || f1 < 0) {
+                if (f0 >= 0) pointerOfFinger[f0] = -1;
+                if (f1 >= 0) pointerOfFinger[f1] = -1;
+                return;
+            }
+            pinchFinger0 = f0;
+            pinchFinger1 = f1;
+            pinchCenterU = mouseHasLast ? mouseLastX : 0.5f;
+            pinchCenterV = mouseHasLast ? mouseLastY : 0.5f;
+            pinchZoomOutStart = cumulativeScale < 1.0f;
+            endFling();
+            if (stylusHovering && stylusPointerId < 0) {
+                stylusHovering = false;
+                link.stylus(nanos, PanelLink.STYLUS_HOVER_EXIT, 0, stylusHoverX, stylusHoverY, 0f, 0f, 0f);
+            }
+            TouchpadGestures.computePinchFingerPair(
+                    pinchCenterU, pinchCenterV, sw, sh, 1.0f, pinchZoomOutStart, pinchPairScratch);
+            sendScreenTouch(nanos, f0, PanelLink.DOWN, pinchPairScratch[0], pinchPairScratch[1]);
+            sendScreenTouch(nanos, f1, PanelLink.DOWN, pinchPairScratch[2], pinchPairScratch[3]);
+            return;
+        }
+        if (phase == TouchpadGestures.PHASE_CHANGED) {
+            if (pinchFinger0 < 0 || pinchFinger1 < 0
+                    || pointerOfFinger[pinchFinger0] != PINCH_SYNTHETIC_0
+                    || pointerOfFinger[pinchFinger1] != PINCH_SYNTHETIC_1) {
+                return;
+            }
+            TouchpadGestures.computePinchFingerPair(
+                    pinchCenterU, pinchCenterV, sw, sh, cumulativeScale, pinchZoomOutStart, pinchPairScratch);
+            sendScreenTouch(nanos, pinchFinger0, PanelLink.MOVE_BATCH, pinchPairScratch[0], pinchPairScratch[1]);
+            sendScreenTouch(nanos, pinchFinger1, PanelLink.MOVE, pinchPairScratch[2], pinchPairScratch[3]);
+            return;
+        }
+        if (phase == TouchpadGestures.PHASE_ENDED || phase == TouchpadGestures.PHASE_CANCELLED) {
+            releaseIosTrackpadPinch(nanos, phase == TouchpadGestures.PHASE_CANCELLED);
+        }
     }
 
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
@@ -1951,6 +2157,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             flags |= PanelLink.STYLUS_FLAG_TOUCH;
             stylusX = x;
             stylusY = y;
+            stylusHovering = false;
+        } else if (inRange) {
+            stylusHoverX = x;
+            stylusHoverY = y;
+            stylusHovering = true;
+        } else {
+            stylusHovering = false;
         }
         if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
         int buttons = e.getButtonState();
@@ -1960,6 +2173,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
     }
 
+    private boolean hasActiveFingerTouch() {
+        for (int f = 0; f < MAX_FINGERS; ++f) {
+            if (pointerOfFinger[f] != -1) return true;
+        }
+        return false;
+    }
+
     @Override
     public boolean onHoverEvent(MotionEvent e) {
         if (!watch && isMouseEvent(e)) {
@@ -1967,6 +2187,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
         if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
+        // Suppress stylus hover reports while direct fingers are touching so iPadOS Pencil Hover
+        // palm rejection does not cancel two-finger undo or pinch/pan gestures in GoodNotes.
+        if (hasActiveFingerTouch() || stylusPointerId >= 0) {
+            if (stylusHovering && stylusPointerId < 0) {
+                stylusHovering = false;
+                link.stylus(timeOf(e), PanelLink.STYLUS_HOVER_EXIT, 0, stylusHoverX, stylusHoverY, 0f, 0f, 0f);
+            }
+            return true;
+        }
         android.graphics.Matrix back = null;
         if (canPose()) {
             synchronized (lock) {
@@ -2044,8 +2273,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
     }
 
-    private static int mouseButtonMask(MotionEvent e) {
-        int s = e.getButtonState();
+    private static int actionButtonMask(int s) {
         int mask = 0;
         if ((s & MotionEvent.BUTTON_PRIMARY) != 0) mask |= 1;
         if ((s & MotionEvent.BUTTON_SECONDARY) != 0) mask |= 2;
@@ -2055,7 +2283,42 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return mask;
     }
 
-    /** Routes physical mouse and trackpad MotionEvents to host pointer/scroll packets (macOS & iOS/iPadOS). */
+    private static int mouseButtonMask(MotionEvent e) {
+        return actionButtonMask(e.getButtonState());
+    }
+
+    private boolean normalizeMouseCoord(float x, float y, int viewW, int viewH, float[] out) {
+        float nx, ny;
+        synchronized (lock) {
+            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
+                nx = (x - screen.left) / screen.width();
+                ny = (y - screen.top) / screen.height();
+            } else if (viewW > 0 && viewH > 0) {
+                nx = x / viewW;
+                ny = y / viewH;
+            } else {
+                return false;
+            }
+        }
+        out[0] = Math.max(0f, Math.min(1f, nx));
+        out[1] = Math.max(0f, Math.min(1f, ny));
+        return true;
+    }
+
+    /** Ensures BKMousePointerController is awake at (px, py) before a phased trackpad scroll/pinch. */
+    private void wakePointerAt(long nanos, float px, float py, int viewW, int viewH) {
+        if (link == null || (mouseHasLast && (mac || mouseCursorAwake))) return;
+        float[] norm = new float[2];
+        if (!normalizeMouseCoord(px, py, viewW, viewH, norm)) return;
+        mouseLastX = norm[0];
+        mouseLastY = norm[1];
+        mouseHasLast = true;
+        mouseButtons = 0;
+        mouseCursorAwake = true;
+        link.pointer(nanos, 0, PanelLink.POINTER_ABSOLUTE, norm[0], norm[1]);
+    }
+
+    /** Routes physical mouse and trackpad MotionEvents to host pointer/scroll/scale packets (macOS & iOS/iPadOS). */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
         if (watch || link == null || !isMouseEvent(e)) return false;
         final boolean hardwarePointer = e.getDeviceId() >= 0;
@@ -2065,6 +2328,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         final boolean captureCandidate = hardwarePointer && !isTouchpadDevice;
         if (captureCandidate) mouseSeen = true;
         int action = e.getActionMasked();
+        int classification = Build.VERSION.SDK_INT >= 29 ? e.getClassification() : 0;
         // Only request Android Pointer Capture for pure physical mice (deviceId >= 0 and not
         // a touchpad): virtual/injected mice (deviceId == -1, e.g. scrcpy) are never delivered
         // to onCapturedPointerEvent, and capturing an external touchpad (such as the OnePlus
@@ -2107,6 +2371,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         if (action == MotionEvent.ACTION_SCROLL) {
+            touchpadGestures.cancelActive(timeOf(e), gestureSink);
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
             if (vy != 0f || hx != 0f) {
@@ -2117,52 +2382,167 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (action == MotionEvent.ACTION_HOVER_ENTER) {
             ptrLogBudget = Math.max(ptrLogBudget, 10);
+            if (classification == TouchpadGestures.CLASSIFICATION_NONE) {
+                touchpadGestures.cancelActive(timeOf(e), gestureSink);
+            }
         }
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
-            mouseHasLast = false;
+            // Preserve mouseHasLast / (mouseLastX, mouseLastY): Android emits ACTION_HOVER_EXIT
+            // immediately before every TouchpadInputMapper 2-finger swipe or pinch stream, and
+            // clearing mouseHasLast caused wakePointerAt() to teleport the cursor to fake-finger
+            // gesture coordinates on continuous scrolls and pinches.
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
             }
             return true;
         }
+
+        // Route Android TouchpadInputMapper multi-finger gestures (2-finger swipe -> phased
+        // scroll, 2-finger pinch -> phased scale) before button synthesis or pointer movement.
+        if (classification == TouchpadGestures.CLASSIFICATION_TWO_FINGER_SWIPE
+                || (touchpadGestures.isSwipeActive()
+                    && (action == MotionEvent.ACTION_MOVE
+                        || action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL))) {
+            if (mouseButtons != 0) {
+                mouseButtons = 0;
+                link.pointer(timeOf(e), 0, 0, 0f, 0f);
+            }
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    if (e.getPointerCount() > 0) {
+                        wakePointerAt(timeOf(e), e.getX(0), e.getY(0), viewW, viewH);
+                        touchpadGestures.onSwipeDown(timeOf(e), e.getX(0), e.getY(0), gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (e.getPointerCount() > 0) {
+                        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+                        for (int h = 0; h < e.getHistorySize(); ++h) {
+                            touchpadGestures.onSwipeMove(timeOf(e, h),
+                                    e.getHistoricalX(0, h), e.getHistoricalY(0, h),
+                                    density, naturalScroll, gestureSink);
+                        }
+                        touchpadGestures.onSwipeMove(timeOf(e),
+                                e.getX(0), e.getY(0), density, naturalScroll, gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    touchpadGestures.onSwipeEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        if (classification == TouchpadGestures.CLASSIFICATION_PINCH
+                || (touchpadGestures.isPinchActive()
+                    && (action == MotionEvent.ACTION_POINTER_DOWN
+                        || action == MotionEvent.ACTION_MOVE
+                        || action == MotionEvent.ACTION_POINTER_UP
+                        || action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL))) {
+            if (mouseButtons != 0) {
+                mouseButtons = 0;
+                link.pointer(timeOf(e), 0, 0, 0f, 0f);
+            }
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    touchpadGestures.onPinchDown(timeOf(e), gestureSink);
+                    return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (e.getPointerCount() >= 2) {
+                        float mx = 0.5f * (e.getX(0) + e.getX(1));
+                        float my = 0.5f * (e.getY(0) + e.getY(1));
+                        wakePointerAt(timeOf(e), mx, my, viewW, viewH);
+                        touchpadGestures.onPinchPointerDown(timeOf(e),
+                                e.getX(0), e.getY(0), e.getX(1), e.getY(1), gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (e.getPointerCount() >= 2) {
+                        for (int h = 0; h < e.getHistorySize(); ++h) {
+                            touchpadGestures.onPinchMove(timeOf(e, h),
+                                    e.getHistoricalX(0, h), e.getHistoricalY(0, h),
+                                    e.getHistoricalX(1, h), e.getHistoricalY(1, h), gestureSink);
+                        }
+                        touchpadGestures.onPinchMove(timeOf(e),
+                                e.getX(0), e.getY(0), e.getX(1), e.getY(1), gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (e.getPointerCount() <= 2) {
+                        touchpadGestures.onPinchPointerUp(timeOf(e), gestureSink);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    touchpadGestures.onPinchEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        if (classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE
+                || classification == TouchpadGestures.CLASSIFICATION_MULTI_FINGER_SWIPE) {
+            if (mouseButtons != 0) {
+                mouseButtons = 0;
+                link.pointer(timeOf(e), 0, 0, 0f, 0f);
+            }
+            float ax = e.getPointerCount() > 0 ? e.getX(0) : 0f;
+            float ay = e.getPointerCount() > 0 ? e.getY(0) : 0f;
+            touchpadGestures.onAmbiguous(action, ax, ay, timeOf(e), gestureSink);
+            return true;
+        }
+
         if (action == MotionEvent.ACTION_CANCEL) {
-            mouseHasLast = false;
+            touchpadGestures.cancelActive(timeOf(e), gestureSink);
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
             }
             return true;
         }
+        touchpadGestures.cancelActive(timeOf(e), gestureSink);
+        if (e.getPointerCount() <= 0) return true;
         float x = e.getX(), y = e.getY();
         int buttons = mouseButtonMask(e);
-        if (buttons == 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)) {
+        if (action == MotionEvent.ACTION_BUTTON_PRESS) {
+            buttons |= actionButtonMask(e.getActionButton());
+        } else if (action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            buttons &= ~actionButtonMask(e.getActionButton());
+        }
+        if (TouchpadGestures.shouldSynthesizePrimaryButton(
+                action, classification, e.getPointerCount(), buttons, isTouchpadDevice)) {
             buttons = 1;
         }
+        if (isTouchpadDevice && buttons == 0 && mouseButtons == 0
+                && classification == TouchpadGestures.CLASSIFICATION_NONE) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                // Record potential 2-finger swipe anchor without moving the guest cursor or
+                // synthesizing a click if TouchpadInputMapper promotes the next MOVE to a swipe.
+                touchpadGestures.onPendingSwipeOrigin(x, y);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                touchpadGestures.clearPendingSwipeOrigin();
+                return true;
+            }
+        }
+        touchpadGestures.clearPendingSwipeOrigin();
         // Map uncaptured pointer/touchpad coordinates (both macOS and iOS/iPadOS) directly to
         // normalized [0, 1] absolute coordinates inside the guest display rect. Sending relative
         // deltas from Android's clamped cursor position caused the hidden Android pointer to hit
         // the Android screen edge before the iPadOS cursor reached the iPad screen edge.
-        if (e.getPointerCount() <= 0) return true;
-        float nx, ny;
-        synchronized (lock) {
-            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
-                nx = (x - screen.left) / screen.width();
-                ny = (y - screen.top) / screen.height();
-            } else if (viewW > 0 && viewH > 0) {
-                nx = x / viewW;
-                ny = y / viewH;
-            } else {
-                return true;
-            }
-        }
-        nx = Math.max(0f, Math.min(1f, nx));
-        ny = Math.max(0f, Math.min(1f, ny));
+        float[] norm = new float[2];
+        if (!normalizeMouseCoord(x, y, viewW, viewH, norm)) return true;
+        float nx = norm[0], ny = norm[1];
         if (ptrLogBudget > 0) {
             ptrLogBudget--;
             android.util.Log.i("iDroidPtr", "abs dev=" + e.getDeviceId()
                     + " src=0x" + Integer.toHexString(e.getSource())
-                    + " act=" + action + " btn=" + buttons
+                    + " act=" + action + " cls=" + classification + " btn=" + buttons
                     + " xy=(" + x + "," + y + ") n=(" + nx + "," + ny + ")");
         }
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons
@@ -2205,6 +2585,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             capturedPrimaryDown = false;
             capturedPadHasLast = false;
             capturedPadScrollActive = false;
+            if (capturedPadScrollBegan) {
+                capturedPadScrollBegan = false;
+                link.scroll(timeOf(e), PanelLink.PHASE_CANCELLED, 0f, 0f);
+            }
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -2272,6 +2656,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 capturedPadLastY = padTapStartY;
                 capturedPadHasLast = true;
                 capturedPadScrollActive = false;
+                if (capturedPadScrollBegan) {
+                    capturedPadScrollBegan = false;
+                    link.scroll(timeOf(e), PanelLink.PHASE_ENDED, 0f, 0f);
+                }
                 if (buttons != mouseButtons || !mouseCursorAwake) {
                     mouseButtons = buttons;
                     float wakeDx = !mouseCursorAwake ? 0.5f : 0f;
@@ -2297,6 +2685,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action == MotionEvent.ACTION_POINTER_UP) {
                 capturedPadHasLast = false;
                 capturedPadScrollActive = false;
+                if (ptrs <= 2 && capturedPadScrollBegan) {
+                    capturedPadScrollBegan = false;
+                    link.scroll(timeOf(e), PanelLink.PHASE_ENDED, 0f, 0f);
+                }
                 if (buttons != mouseButtons) {
                     mouseButtons = buttons;
                     link.pointer(timeOf(e), buttons, 0, 0f, 0f);
@@ -2306,6 +2698,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action == MotionEvent.ACTION_UP) {
                 capturedPadHasLast = false;
                 capturedPadScrollActive = false;
+                if (capturedPadScrollBegan) {
+                    capturedPadScrollBegan = false;
+                    link.scroll(timeOf(e), PanelLink.PHASE_ENDED, 0f, 0f);
+                }
                 long dur = e.getEventTime() - padTapDownMs;
                 if (buttons != mouseButtons) {
                     mouseButtons = buttons;
@@ -2320,7 +2716,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 return true;
             }
             if (ptrs >= 2 && buttons == 0) {
-                // Two-finger scroll on captured touchpad.
+                // Two-finger phased scroll on captured touchpad.
                 float cx = 0.5f * (e.getX(0) + e.getX(1));
                 float cy = 0.5f * (e.getY(0) + e.getY(1));
                 capturedPadHasLast = false;
@@ -2328,10 +2724,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     float sdx = cx - capturedPadScrollX;
                     float sdy = cy - capturedPadScrollY;
                     if (Math.abs(sdx) > 4f || Math.abs(sdy) > 4f) padTapMoved = true;
-                    float step = density * 14f;
+                    float step = density * 12f;
                     float sign = naturalScroll ? 1f : -1f;
                     if (sdx != 0f || sdy != 0f) {
-                        link.wheel((sdy / step) * sign, (-sdx / step) * sign);
+                        int phase = capturedPadScrollBegan ? PanelLink.PHASE_CHANGED : PanelLink.PHASE_BEGAN;
+                        capturedPadScrollBegan = true;
+                        link.scroll(timeOf(e), phase, (sdy / step) * sign, (sdx / step) * sign);
                     }
                 }
                 capturedPadScrollX = cx;
@@ -2340,6 +2738,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 return true;
             }
             capturedPadScrollActive = false;
+            if (capturedPadScrollBegan) {
+                capturedPadScrollBegan = false;
+                link.scroll(timeOf(e), PanelLink.PHASE_ENDED, 0f, 0f);
+            }
             float px = e.getX(0), py = e.getY(0);
             float dx = 0f, dy = 0f;
             if (hasRelAxes) {
@@ -2500,8 +2902,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         link.stylus(timeOf(e), PanelLink.STYLUS_CANCEL, 0, stylusX, stylusY, 0f, 0f, 0f);
                     }
                     stylusPointerId = pid;
+                    stylusHovering = false;
                     sendStylusSample(timeOf(e), PanelLink.STYLUS_DOWN, true, true, e, i, -1);
                 } else {
+                    if (!mac && stylusHovering && stylusPointerId < 0) {
+                        stylusHovering = false;
+                        link.stylus(timeOf(e), PanelLink.STYLUS_HOVER_EXIT, 0, stylusHoverX, stylusHoverY, 0f, 0f, 0f);
+                    }
                     int f = fingerOf(e.getPointerId(i), true);
                     if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
                 }
@@ -2509,10 +2916,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             case MotionEvent.ACTION_MOVE:
                 // Every sample the system batched, so fast swipes keep their shape, each with
-                // its own time and in the order of those: they all arrive in one moment.
+                // its own time and in the order of those: stage multi-finger moves per scan slice
+                // with MOVE_BATCH so ikernel flushes one atomic PathCollection report per frame.
                 for (int h = 0; h <= e.getHistorySize(); ++h) {
                     boolean last = h == e.getHistorySize();
                     long at = last ? timeOf(e) : timeOf(e, h);
+                    int lastFingerIndex = -1;
+                    for (int i = 0; i < e.getPointerCount(); ++i) {
+                        if (!mac && isStylus(e, i)) continue;
+                        if (fingerOf(e.getPointerId(i), false) >= 0) lastFingerIndex = i;
+                    }
                     for (int i = 0; i < e.getPointerCount(); ++i) {
                         if (!mac && isStylus(e, i)) {
                             if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
@@ -2522,8 +2935,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         }
                         int f = fingerOf(e.getPointerId(i), false);
                         if (f < 0) continue;
-                        if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
-                        else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
+                        int phase = (i == lastFingerIndex) ? PanelLink.MOVE : PanelLink.MOVE_BATCH;
+                        if (last) send(at, f, phase, e.getX(i), e.getY(i));
+                        else send(at, f, phase, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
                     }
                 }
                 break;

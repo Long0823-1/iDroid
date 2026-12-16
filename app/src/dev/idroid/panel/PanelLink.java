@@ -33,8 +33,12 @@ final class PanelLink {
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
+    private static final int HW_KEYBOARD = 0x424B4449;    // 'IDKB'
 
-    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, MOVE_BATCH = 4;
+    static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2,
+            PHASE_ENDED = 4, PHASE_CANCELLED = 8;
+    private static final int WHEEL_SCROLL = 0, WHEEL_SCALE = 1;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
@@ -56,6 +60,7 @@ final class PanelLink {
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
         void onPower(PanelLink source, boolean on, int hz);
+        void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -74,6 +79,8 @@ final class PanelLink {
     private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
+    private volatile boolean hwKeyboard;     // whether an external hardware keyboard is attached
+    private volatile boolean hwKeyboardSet;
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -102,6 +109,11 @@ final class PanelLink {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
         if (ms != null) ms.refreshDisplayRotation();
+    }
+
+    /** True once the activity has retired this link, not on a temporary disconnect. */
+    boolean stopped() {
+        return !running;
     }
 
     void stop() {
@@ -229,13 +241,35 @@ final class PanelLink {
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
     }
 
+    /** Dynamically attaches or detaches the guest's external USB keyboard HID service. */
+    void hardwareKeyboard(boolean attached) {
+        if (hwKeyboardSet && hwKeyboard == attached) return;
+        hwKeyboard = attached;
+        hwKeyboardSet = true;
+        sendHardwareKeyboard();
+    }
+
+    private void sendHardwareKeyboard() {
+        send(packet(HW_KEYBOARD).putInt(hwKeyboard ? 1 : 0).putInt(0).putInt(0).putInt(0));
+    }
+
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
         wheel(turn, 0f);
     }
 
     void wheel(float dy, float dx) {
-        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
+        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(PHASE_NONE).putInt(WHEEL_SCROLL));
+    }
+
+    /** Phased two-finger trackpad scroll (IOHIDEventTypeScroll, phase in options[31:24]). */
+    void scroll(long nanos, int phase, float dy, float dx) {
+        sendInput(true, nanos, packet(WHEEL).putFloat(dy).putFloat(dx).putInt(phase).putInt(WHEEL_SCROLL));
+    }
+
+    /** Phased two-finger trackpad pinch zoom (IOHIDEventTypeScale, incremental ScaleZ delta). */
+    void pinch(long nanos, int phase, float scaleDelta) {
+        sendInput(true, nanos, packet(WHEEL).putFloat(scaleDelta).putFloat(0f).putInt(phase).putInt(WHEEL_SCALE));
     }
 
     private static ByteBuffer packet(int magic) {
@@ -306,16 +340,27 @@ final class PanelLink {
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                if (hwKeyboardSet) sendHardwareKeyboard();
                 sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
+                int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        listener.onPower(this, a != 0, b);
+                        if (a != power || b != rate) {
+                            power = a;
+                            rate = b;
+                            listener.onPower(this, a != 0, b);
+                        }
+                        int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
+                        if (level != percent) {
+                            percent = level;
+                            listener.onBrightness(this, level);
+                        }
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {

@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -15,12 +16,14 @@
 #include "identity.h"
 #include "log.h"
 #include "path.h"
-#include "proc.h"
 #include "shm.h"
 #include "vm.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
+namespace proc {
+int32_t self_pid();
+}
 }
 
 namespace idroid::sep {
@@ -30,6 +33,12 @@ constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2u);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002e8u);
 constexpr uint32_t kLegacyWrappedKeyMagic = 0x574b4449u;  // 'IDKW': pre-vSEP AppleKeyStore envelope
+
+// Verified iPadOS 27.2.1 (24B156) AKSIdentity.State & LockState constants:
+//   noPin=0x2 | beenUnlocked=0x4 | seHealthy=0x4000 | seBeenUnlocked=0x8000 => 0xc006
+//   LockState.disabled => 3
+constexpr uint32_t kAksUnlockedDeviceState = 0xc006u;
+constexpr uint32_t kAksLockStateDisabled = 3u;
 
 // Shared virtual SEP hardware state (initialized once in PID 1, shared across forks).
 struct SepShm {
@@ -43,9 +52,22 @@ struct SepShm {
 };
 
 SepShm* g_sep = nullptr;
+SepShm g_local_fallback_sep = {};
+
+const uint8_t* active_refkey_master() {
+  if (g_sep && g_sep->initialized) return g_sep->refkey_master;
+  if (g_local_fallback_sep.initialized) return g_local_fallback_sep.refkey_master;
+  static const uint8_t kDefaultRefMaster[32] = {
+      0x69, 0x44, 0x72, 0x6f, 0x69, 0x64, 0x2d, 0x76,
+      0x53, 0x45, 0x50, 0x2d, 0x52, 0x65, 0x66, 0x4b,
+      0x65, 0x79, 0x2d, 0x46, 0x61, 0x6c, 0x6c, 0x62,
+      0x61, 0x63, 0x6b, 0x2d, 0x53, 0x65, 0x65, 0x64,
+  };
+  return kDefaultRefMaster;
+}
 
 // ---------------------------------------------------------------------------
-// Clean-room SHA-256 (FIPS 180-4)
+// Clean-room SHA-256 (FIPS 180-4), HMAC-SHA256, HKDF-SHA256, ANSI X9.63 KDF
 // ---------------------------------------------------------------------------
 struct Sha256 {
   uint32_t h[8];
@@ -138,12 +160,8 @@ struct Sha256 {
     uint8_t pad = 0x80;
     update(&pad, 1);
     uint8_t zero[64] = {};
-    if (fill > 56) {
-      update(zero, 64 - fill);
-    }
-    if (fill < 56) {
-      update(zero, 56 - fill);
-    }
+    if (fill > 56) update(zero, 64 - fill);
+    if (fill < 56) update(zero, 56 - fill);
     uint8_t len_be[8];
     for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
     update(len_be, 8);
@@ -156,15 +174,19 @@ struct Sha256 {
   }
 };
 
+void sha256_once(const void* data, size_t n, uint8_t out[32]) {
+  Sha256 s;
+  s.init();
+  if (n) s.update(data, n);
+  s.final(out);
+}
+
 void hmac_sha256(const uint8_t* key, size_t key_len, const void* msg, size_t msg_len,
                  uint8_t out[32]) {
   uint8_t k[64] = {};
   if (key_len > 64) {
-    Sha256 s;
-    s.init();
-    s.update(key, key_len);
-    s.final(k);
-  } else {
+    sha256_once(key, key_len, k);
+  } else if (key_len) {
     memcpy(k, key, key_len);
   }
   uint8_t ipad[64], opad[64];
@@ -176,7 +198,7 @@ void hmac_sha256(const uint8_t* key, size_t key_len, const void* msg, size_t msg
   Sha256 s1;
   s1.init();
   s1.update(ipad, 64);
-  s1.update(msg, msg_len);
+  if (msg_len) s1.update(msg, msg_len);
   s1.final(inner);
 
   Sha256 s2;
@@ -195,12 +217,26 @@ void hkdf_sha256_32(const uint8_t* salt, size_t salt_len, const uint8_t* ikm, si
   hmac_sha256(prk, 32, msg.data(), msg.size(), out);
 }
 
+// ANSI X9.63 KDF with SHA-256 (32-byte output: 16B AES-128 key || 16B GCM IV).
+void x963_kdf_sha256_32(const uint8_t shared_x[32], const uint8_t* sinfo_a, size_t sinfo_a_len,
+                        const uint8_t* sinfo_b, size_t sinfo_b_len, uint8_t out[32]) {
+  static constexpr uint8_t kCounter1[4] = {0, 0, 0, 1};
+  Sha256 s;
+  s.init();
+  s.update(shared_x, 32);
+  s.update(kCounter1, 4);
+  if (sinfo_a && sinfo_a_len) s.update(sinfo_a, sinfo_a_len);
+  if (sinfo_b && sinfo_b_len) s.update(sinfo_b, sinfo_b_len);
+  s.final(out);
+}
+
 // ---------------------------------------------------------------------------
-// Clean-room AES-256 (FIPS 197) + RFC 3394 AES-256 Key Wrap / Key Unwrap
+// Clean-room AES-128 / AES-256 (FIPS 197), RFC 3394 Key Wrap, and AES-GCM
 // ---------------------------------------------------------------------------
-struct Aes256 {
+struct AesCipher {
   uint32_t ek[60];
   uint32_t dk[60];
+  int nr = 14;
 
   static constexpr uint8_t kSbox[256] = {
       0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -258,26 +294,30 @@ struct Aes256 {
            static_cast<uint32_t>(kSbox[w & 0xff]);
   }
 
-  void set_key(const uint8_t key[32]) {
-    static constexpr uint32_t kRcon[8] = {0x01000000u, 0x02000000u, 0x04000000u, 0x08000000u,
-                                          0x10000000u, 0x20000000u, 0x40000000u, 0x80000000u};
-    for (int i = 0; i < 8; ++i) {
+  void set_key(const uint8_t* key, size_t key_bytes) {
+    static constexpr uint32_t kRcon[10] = {
+        0x01000000u, 0x02000000u, 0x04000000u, 0x08000000u, 0x10000000u,
+        0x20000000u, 0x40000000u, 0x80000000u, 0x1b000000u, 0x36000000u};
+    const int nk = (key_bytes == 16) ? 4 : 8;
+    nr = (nk == 4) ? 10 : 14;
+    const int total_words = 4 * (nr + 1);
+    for (int i = 0; i < nk; ++i) {
       ek[i] = (static_cast<uint32_t>(key[4 * i]) << 24) |
               (static_cast<uint32_t>(key[4 * i + 1]) << 16) |
               (static_cast<uint32_t>(key[4 * i + 2]) << 8) |
               static_cast<uint32_t>(key[4 * i + 3]);
     }
-    for (int i = 8; i < 60; ++i) {
+    for (int i = nk; i < total_words; ++i) {
       uint32_t t = ek[i - 1];
-      if ((i % 8) == 0) {
-        t = sub_word((t << 8) | (t >> 24)) ^ kRcon[i / 8 - 1];
-      } else if ((i % 8) == 4) {
+      if ((i % nk) == 0) {
+        t = sub_word((t << 8) | (t >> 24)) ^ kRcon[i / nk - 1];
+      } else if (nk == 8 && (i % nk) == 4) {
         t = sub_word(t);
       }
-      ek[i] = ek[i - 8] ^ t;
+      ek[i] = ek[i - nk] ^ t;
     }
-    for (int r = 0; r <= 14; ++r) {
-      for (int c = 0; c < 4; ++c) dk[r * 4 + c] = ek[(14 - r) * 4 + c];
+    for (int r = 0; r <= nr; ++r) {
+      for (int c = 0; c < 4; ++c) dk[r * 4 + c] = ek[(nr - r) * 4 + c];
     }
   }
 
@@ -294,13 +334,12 @@ struct Aes256 {
     uint8_t s[16];
     memcpy(s, in, 16);
     add_round_key(s, ek);
-    for (int r = 1; r <= 14; ++r) {
+    for (int r = 1; r <= nr; ++r) {
       for (int i = 0; i < 16; ++i) s[i] = kSbox[s[i]];
-      // ShiftRows (column-major layout: s[col*4 + row])
       uint8_t t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
       t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
       t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
-      if (r < 14) {
+      if (r < nr) {
         for (int c = 0; c < 4; ++c) {
           uint8_t a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
           uint8_t ax = a0 ^ a1 ^ a2 ^ a3;
@@ -319,14 +358,13 @@ struct Aes256 {
     uint8_t s[16];
     memcpy(s, in, 16);
     add_round_key(s, dk);
-    for (int r = 1; r <= 14; ++r) {
-      // InvShiftRows
+    for (int r = 1; r <= nr; ++r) {
       uint8_t t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
       t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
       t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
       for (int i = 0; i < 16; ++i) s[i] = kInvSbox[s[i]];
       add_round_key(s, dk + r * 4);
-      if (r < 14) {
+      if (r < nr) {
         for (int c = 0; c < 4; ++c) {
           uint8_t a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
           s[4 * c] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
@@ -345,8 +383,8 @@ bool aes256_key_wrap(const uint8_t kek[32], const uint8_t iv[8],
                      const uint8_t* pt, size_t pt_len, uint8_t* ct_out) {
   if (pt_len < 16 || (pt_len % 8) != 0) return false;
   const size_t n = pt_len / 8;
-  Aes256 aes;
-  aes.set_key(kek);
+  AesCipher aes;
+  aes.set_key(kek, 32);
   uint8_t a[8];
   memcpy(a, iv, 8);
   memcpy(ct_out + 8, pt, pt_len);
@@ -369,8 +407,8 @@ bool aes256_key_unwrap(const uint8_t kek[32], const uint8_t expected_iv[8],
                        const uint8_t* ct, size_t ct_len, uint8_t* pt_out) {
   if (ct_len < 24 || (ct_len % 8) != 0) return false;
   const size_t n = ct_len / 8 - 1;
-  Aes256 aes;
-  aes.set_key(kek);
+  AesCipher aes;
+  aes.set_key(kek, 32);
   uint8_t a[8];
   memcpy(a, ct, 8);
   memcpy(pt_out, ct + 8, n * 8);
@@ -390,10 +428,502 @@ bool aes256_key_unwrap(const uint8_t kek[32], const uint8_t expected_iv[8],
   return diff == 0;
 }
 
+// NIST SP 800-38D GHASH multiplication in GF(2^128) (big-endian bit reflection, R = 0xe1 || 0^120).
+void ghash_mul(const uint8_t x[16], const uint8_t h[16], uint8_t z_out[16]) {
+  uint8_t z[16] = {};
+  uint8_t v[16];
+  memcpy(v, h, 16);
+  for (int i = 0; i < 128; ++i) {
+    uint8_t bit = (x[i >> 3] >> (7 - (i & 7))) & 1u;
+    uint8_t mask = static_cast<uint8_t>(-static_cast<int8_t>(bit));
+    for (int k = 0; k < 16; ++k) z[k] ^= (v[k] & mask);
+    uint8_t lsb = v[15] & 1u;
+    for (int k = 15; k > 0; --k) v[k] = static_cast<uint8_t>((v[k] >> 1) | ((v[k - 1] & 1u) << 7));
+    v[0] >>= 1;
+    if (lsb) v[0] ^= 0xe1u;
+  }
+  memcpy(z_out, z, 16);
+}
+
+void ghash_update(uint8_t y[16], const uint8_t h[16], const uint8_t* data, size_t len) {
+  while (len >= 16) {
+    for (int k = 0; k < 16; ++k) y[k] ^= data[k];
+    ghash_mul(y, h, y);
+    data += 16;
+    len -= 16;
+  }
+  if (len > 0) {
+    for (size_t k = 0; k < len; ++k) y[k] ^= data[k];
+    ghash_mul(y, h, y);
+  }
+}
+
+void ghash_compute(const uint8_t h[16], const uint8_t* aad, size_t aad_len,
+                   const uint8_t* ct, size_t ct_len, uint8_t out[16]) {
+  uint8_t y[16] = {};
+  if (aad && aad_len) ghash_update(y, h, aad, aad_len);
+  if (ct && ct_len) ghash_update(y, h, ct, ct_len);
+  uint8_t lens[16] = {};
+  uint64_t abits = static_cast<uint64_t>(aad_len) * 8;
+  uint64_t cbits = static_cast<uint64_t>(ct_len) * 8;
+  for (int i = 0; i < 8; ++i) {
+    lens[i] = static_cast<uint8_t>(abits >> (56 - 8 * i));
+    lens[8 + i] = static_cast<uint8_t>(cbits >> (56 - 8 * i));
+  }
+  for (int k = 0; k < 16; ++k) y[k] ^= lens[k];
+  ghash_mul(y, h, out);
+}
+
+void gcm_inc32(uint8_t cb[16]) {
+  uint32_t c = (static_cast<uint32_t>(cb[12]) << 24) | (static_cast<uint32_t>(cb[13]) << 16) |
+               (static_cast<uint32_t>(cb[14]) << 8) | static_cast<uint32_t>(cb[15]);
+  ++c;
+  cb[12] = static_cast<uint8_t>(c >> 24);
+  cb[13] = static_cast<uint8_t>(c >> 16);
+  cb[14] = static_cast<uint8_t>(c >> 8);
+  cb[15] = static_cast<uint8_t>(c);
+}
+
+void gcm_derive_j0(const uint8_t h[16], const uint8_t* iv, size_t iv_len, uint8_t j0[16]) {
+  if (iv_len == 12) {
+    memcpy(j0, iv, 12);
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+  } else {
+    ghash_compute(h, nullptr, 0, iv, iv_len, j0);
+  }
+}
+
+void gcm_ctr(const AesCipher& aes, const uint8_t j0[16], const uint8_t* in, size_t len, uint8_t* out) {
+  uint8_t cb[16], ks[16];
+  memcpy(cb, j0, 16);
+  size_t off = 0;
+  while (off < len) {
+    gcm_inc32(cb);
+    aes.encrypt_block(cb, ks);
+    size_t take = (len - off < 16) ? (len - off) : 16;
+    for (size_t i = 0; i < take; ++i) out[off + i] = in[off + i] ^ ks[i];
+    off += take;
+  }
+}
+
+void aes_gcm_encrypt(const uint8_t* key, size_t key_bytes, const uint8_t* iv, size_t iv_len,
+                     const uint8_t* aad, size_t aad_len, const uint8_t* pt, size_t pt_len,
+                     uint8_t* ct_out, uint8_t tag_out[16]) {
+  AesCipher aes;
+  aes.set_key(key, key_bytes);
+  uint8_t zero[16] = {}, h[16], j0[16], s_j0[16], gh[16];
+  aes.encrypt_block(zero, h);
+  gcm_derive_j0(h, iv, iv_len, j0);
+  if (pt_len) gcm_ctr(aes, j0, pt, pt_len, ct_out);
+  ghash_compute(h, aad, aad_len, ct_out, pt_len, gh);
+  aes.encrypt_block(j0, s_j0);
+  for (int i = 0; i < 16; ++i) tag_out[i] = gh[i] ^ s_j0[i];
+}
+
+bool aes_gcm_decrypt(const uint8_t* key, size_t key_bytes, const uint8_t* iv, size_t iv_len,
+                     const uint8_t* aad, size_t aad_len, const uint8_t* ct, size_t ct_len,
+                     const uint8_t tag[16], uint8_t* pt_out) {
+  AesCipher aes;
+  aes.set_key(key, key_bytes);
+  uint8_t zero[16] = {}, h[16], j0[16], s_j0[16], gh[16];
+  aes.encrypt_block(zero, h);
+  gcm_derive_j0(h, iv, iv_len, j0);
+  ghash_compute(h, aad, aad_len, ct, ct_len, gh);
+  aes.encrypt_block(j0, s_j0);
+  uint8_t diff = 0;
+  for (int i = 0; i < 16; ++i) diff |= static_cast<uint8_t>((gh[i] ^ s_j0[i]) ^ tag[i]);
+  if (diff != 0) return false;
+  if (ct_len) gcm_ctr(aes, j0, ct, ct_len, pt_out);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room NIST P-256 (secp256r1) Arithmetic, RFC 6090 Compact Points,
+// RFC 6979 Deterministic ECDSA, ECDH, and Apple ECIES (AES-128-GCM)
+// ---------------------------------------------------------------------------
+namespace p256 {
+
+struct U256 {
+  uint64_t w[4];  // little-endian limbs: w[0] is least significant 64 bits
+};
+
+constexpr U256 kZero = {{0, 0, 0, 0}};
+constexpr U256 kOne = {{1, 0, 0, 0}};
+constexpr U256 kThree = {{3, 0, 0, 0}};
+constexpr U256 kP = {{0xffffffffffffffffULL, 0x00000000ffffffffULL,
+                      0x0000000000000000ULL, 0xffffffff00000001ULL}};
+constexpr U256 kN = {{0xf3b9cac2fc632551ULL, 0xbce6faada7179e84ULL,
+                      0xffffffffffffffffULL, 0xffffffff00000000ULL}};
+constexpr U256 kHalfN = {{0x79dce5617e3192a8ULL, 0xde737d56d38bcf42ULL,
+                          0x7fffffffffffffffULL, 0x7fffffff80000000ULL}};
+constexpr U256 kB = {{0x3bce3c3e27d2604bULL, 0x651d06b0cc53b0f6ULL,
+                      0xb3ebbd55769886bcULL, 0x5ac635d8aa3a93e7ULL}};
+constexpr U256 kGx = {{0xf4a13945d898c296ULL, 0x77037d812deb33a0ULL,
+                       0xf8bce6e563a440f2ULL, 0x6b17d1f2e12c4247ULL}};
+constexpr U256 kGy = {{0xcbb6406837bf51f5ULL, 0x2bce33576b315eceULL,
+                       0x8ee7eb4a7c0f9e16ULL, 0x4fe342e2fe1a7f9bULL}};
+// (p + 1) / 4 for square root mod p (since p == 3 mod 4).
+constexpr U256 kSqrtExp = {{0x0000000000000000ULL, 0x0000000040000000ULL,
+                            0x4000000000000000ULL, 0x3fffffffc0000000ULL}};
+// p - 2 and n - 2 for Fermat inversion.
+constexpr U256 kPm2 = {{0xfffffffffffffffdULL, 0x00000000ffffffffULL,
+                        0x0000000000000000ULL, 0xffffffff00000001ULL}};
+constexpr U256 kNm2 = {{0xf3b9cac2fc63254fULL, 0xbce6faada7179e84ULL,
+                        0xffffffffffffffffULL, 0xffffffff00000000ULL}};
+
+inline bool is_zero(const U256& a) { return (a.w[0] | a.w[1] | a.w[2] | a.w[3]) == 0; }
+
+inline int cmp(const U256& a, const U256& b) {
+  for (int i = 3; i >= 0; --i) {
+    if (a.w[i] != b.w[i]) return a.w[i] < b.w[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+U256 from_be(const uint8_t b[32]) {
+  U256 r{};
+  for (int i = 0; i < 4; ++i) {
+    const uint8_t* p = b + (3 - i) * 8;
+    r.w[i] = (static_cast<uint64_t>(p[0]) << 56) | (static_cast<uint64_t>(p[1]) << 48) |
+             (static_cast<uint64_t>(p[2]) << 40) | (static_cast<uint64_t>(p[3]) << 32) |
+             (static_cast<uint64_t>(p[4]) << 24) | (static_cast<uint64_t>(p[5]) << 16) |
+             (static_cast<uint64_t>(p[6]) << 8) | static_cast<uint64_t>(p[7]);
+  }
+  return r;
+}
+
+void to_be(const U256& a, uint8_t b[32]) {
+  for (int i = 0; i < 4; ++i) {
+    uint64_t x = a.w[3 - i];
+    for (int k = 0; k < 8; ++k) b[i * 8 + k] = static_cast<uint8_t>(x >> (56 - 8 * k));
+  }
+}
+
+uint64_t raw_add(const U256& a, const U256& b, U256* out) {
+  __uint128_t c = 0;
+  for (int i = 0; i < 4; ++i) {
+    c += static_cast<__uint128_t>(a.w[i]) + b.w[i];
+    out->w[i] = static_cast<uint64_t>(c);
+    c >>= 64;
+  }
+  return static_cast<uint64_t>(c);
+}
+
+uint64_t raw_sub(const U256& a, const U256& b, U256* out) {
+  __uint128_t borrow = 0;
+  for (int i = 0; i < 4; ++i) {
+    __uint128_t ai = a.w[i];
+    __uint128_t bi = static_cast<__uint128_t>(b.w[i]) + borrow;
+    if (ai >= bi) {
+      out->w[i] = static_cast<uint64_t>(ai - bi);
+      borrow = 0;
+    } else {
+      out->w[i] = static_cast<uint64_t>((static_cast<__uint128_t>(1) << 64) + ai - bi);
+      borrow = 1;
+    }
+  }
+  return static_cast<uint64_t>(borrow);
+}
+
+U256 mod_add(const U256& a, const U256& b, const U256& m) {
+  U256 r;
+  uint64_t c = raw_add(a, b, &r);
+  if (c || cmp(r, m) >= 0) raw_sub(r, m, &r);
+  return r;
+}
+
+U256 mod_sub(const U256& a, const U256& b, const U256& m) {
+  U256 r;
+  if (raw_sub(a, b, &r)) raw_add(r, m, &r);
+  return r;
+}
+
+U256 mod_neg(const U256& a, const U256& m) {
+  return is_zero(a) ? kZero : mod_sub(m, a, m);
+}
+
+// Exact 512-bit product modulo m (both inputs < m).
+U256 mod_mul(const U256& a, const U256& b, const U256& m) {
+  uint64_t prod[8] = {};
+  for (int i = 0; i < 4; ++i) {
+    __uint128_t carry = 0;
+    for (int j = 0; j < 4; ++j) {
+      __uint128_t cur = prod[i + j] + static_cast<__uint128_t>(a.w[i]) * b.w[j] + carry;
+      prod[i + j] = static_cast<uint64_t>(cur);
+      carry = cur >> 64;
+    }
+    prod[i + 4] = static_cast<uint64_t>(carry);
+  }
+  U256 rem = {{prod[4], prod[5], prod[6], prod[7]}};
+  if (cmp(rem, m) >= 0) raw_sub(rem, m, &rem);
+  for (int bit = 255; bit >= 0; --bit) {
+    uint64_t in_bit = (prod[bit >> 6] >> (bit & 63)) & 1ULL;
+    uint64_t top = rem.w[3] >> 63;
+    rem.w[3] = (rem.w[3] << 1) | (rem.w[2] >> 63);
+    rem.w[2] = (rem.w[2] << 1) | (rem.w[1] >> 63);
+    rem.w[1] = (rem.w[1] << 1) | (rem.w[0] >> 63);
+    rem.w[0] = (rem.w[0] << 1) | in_bit;
+    if (top || cmp(rem, m) >= 0) raw_sub(rem, m, &rem);
+  }
+  return rem;
+}
+
+U256 mod_sqr(const U256& a, const U256& m) { return mod_mul(a, a, m); }
+
+U256 mod_pow(U256 base, const U256& exp, const U256& m) {
+  U256 res = kOne;
+  for (int i = 0; i < 256; ++i) {
+    if ((exp.w[i >> 6] >> (i & 63)) & 1ULL) res = mod_mul(res, base, m);
+    base = mod_sqr(base, m);
+  }
+  return res;
+}
+
+U256 fp_inv(const U256& a) { return mod_pow(a, kPm2, kP); }
+U256 fn_inv(const U256& a) { return mod_pow(a, kNm2, kN); }
+
+struct JacPoint {
+  U256 x, y, z;
+  bool inf;
+};
+
+JacPoint point_double(const JacPoint& P) {
+  if (P.inf || is_zero(P.y)) return {kZero, kZero, kZero, true};
+  // Short Weierstrass a = -3 Jacobian doubling ( Cohen-Miyaji-Ono ).
+  U256 z2 = mod_sqr(P.z, kP);
+  U256 x_m_z2 = mod_sub(P.x, z2, kP);
+  U256 x_p_z2 = mod_add(P.x, z2, kP);
+  U256 t = mod_mul(x_m_z2, x_p_z2, kP);
+  U256 m = mod_add(mod_add(t, t, kP), t, kP);  // 3 * (X - Z^2)(X + Z^2)
+  U256 y2 = mod_sqr(P.y, kP);
+  U256 xy2 = mod_mul(P.x, y2, kP);
+  U256 s = mod_add(xy2, xy2, kP);
+  s = mod_add(s, s, kP);  // 4 * X * Y^2
+  U256 x3 = mod_sub(mod_sqr(m, kP), mod_add(s, s, kP), kP);
+  U256 y4 = mod_sqr(y2, kP);
+  U256 y4_8 = mod_add(y4, y4, kP);
+  y4_8 = mod_add(y4_8, y4_8, kP);
+  y4_8 = mod_add(y4_8, y4_8, kP);  // 8 * Y^4
+  U256 y3 = mod_sub(mod_mul(m, mod_sub(s, x3, kP), kP), y4_8, kP);
+  U256 yz = mod_mul(P.y, P.z, kP);
+  U256 z3 = mod_add(yz, yz, kP);
+  return {x3, y3, z3, false};
+}
+
+JacPoint point_add_mixed(const JacPoint& P, const U256& qx, const U256& qy) {
+  if (P.inf) return {qx, qy, kOne, false};
+  U256 z1z1 = mod_sqr(P.z, kP);
+  U256 u2 = mod_mul(qx, z1z1, kP);
+  U256 s2 = mod_mul(qy, mod_mul(P.z, z1z1, kP), kP);
+  if (cmp(P.x, u2) == 0) {
+    if (cmp(P.y, s2) == 0) return point_double(P);
+    return {kZero, kZero, kZero, true};
+  }
+  U256 h = mod_sub(u2, P.x, kP);
+  U256 hh = mod_sqr(h, kP);
+  U256 hhh = mod_mul(h, hh, kP);
+  U256 r = mod_sub(s2, P.y, kP);
+  U256 v = mod_mul(P.x, hh, kP);
+  U256 x3 = mod_sub(mod_sub(mod_sqr(r, kP), hhh, kP), mod_add(v, v, kP), kP);
+  U256 y3 = mod_sub(mod_mul(r, mod_sub(v, x3, kP), kP), mod_mul(P.y, hhh, kP), kP);
+  U256 z3 = mod_mul(P.z, h, kP);
+  return {x3, y3, z3, false};
+}
+
+bool scalar_mul(const U256& k, const U256& px, const U256& py, U256* out_x, U256* out_y) {
+  if (is_zero(k)) return false;
+  JacPoint R = {kZero, kZero, kZero, true};
+  for (int bit = 255; bit >= 0; --bit) {
+    R = point_double(R);
+    if ((k.w[bit >> 6] >> (bit & 63)) & 1ULL) {
+      R = point_add_mixed(R, px, py);
+    }
+  }
+  if (R.inf || is_zero(R.z)) return false;
+  U256 zi = fp_inv(R.z);
+  U256 zi2 = mod_sqr(zi, kP);
+  U256 zi3 = mod_mul(zi2, zi, kP);
+  *out_x = mod_mul(R.x, zi2, kP);
+  *out_y = mod_mul(R.y, zi3, kP);
+  return true;
+}
+
+bool is_on_curve(const U256& x, const U256& y) {
+  if (cmp(x, kP) >= 0 || cmp(y, kP) >= 0) return false;
+  U256 lhs = mod_sqr(y, kP);
+  U256 x3 = mod_mul(mod_sqr(x, kP), x, kP);
+  U256 three_x = mod_mul(kThree, x, kP);
+  U256 rhs = mod_add(mod_sub(x3, three_x, kP), kB, kP);
+  return cmp(lhs, rhs) == 0;
+}
+
+// Reduce arbitrary 256-bit digest/seed into [1, n-1].
+U256 reduce_mod_n(const uint8_t bytes[32]) {
+  U256 v = from_be(bytes);
+  if (cmp(v, kN) >= 0) raw_sub(v, kN, &v);
+  return v;
+}
+
+void derive_scalar_from_seed(const uint8_t seed[32], U256* d_out) {
+  uint8_t cur[32];
+  memcpy(cur, seed, 32);
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    U256 d = reduce_mod_n(cur);
+    if (!is_zero(d)) {
+      *d_out = d;
+      return;
+    }
+    sha256_once(cur, 32, cur);
+  }
+  *d_out = kOne;
+}
+
+// Verified libcorecrypto _ccec_compact_transform_key (0x01d38c8ed8..0x01d38c8f2c):
+// normalize private scalar d in [1, n-1] so Q = d*G has y <= p - y (RFC 6090 compact form).
+void normalize_compact_keypair(U256* d_io, U256* qx_out, U256* qy_out) {
+  U256 qx{}, qy{};
+  scalar_mul(*d_io, kGx, kGy, &qx, &qy);
+  U256 neg_y = mod_neg(qy, kP);
+  if (cmp(qy, neg_y) > 0) {
+    qy = neg_y;
+    *d_io = mod_sub(kN, *d_io, kN);
+  }
+  *qx_out = qx;
+  *qy_out = qy;
+}
+
+// Import 65-byte X9.63 (04||X||Y), 33-byte SEC1 (02/03||X), or 32-byte RFC 6090 compact (X, low Y).
+bool import_public_key(const uint8_t* pub, size_t len, U256* x_out, U256* y_out) {
+  if (len == 65 && pub[0] == 0x04) {
+    U256 x = from_be(pub + 1);
+    U256 y = from_be(pub + 33);
+    if (!is_on_curve(x, y)) return false;
+    *x_out = x;
+    *y_out = y;
+    return true;
+  }
+  if (len == 32 || (len == 33 && (pub[0] == 0x02 || pub[0] == 0x03))) {
+    const uint8_t* xb = (len == 32) ? pub : (pub + 1);
+    U256 x = from_be(xb);
+    if (cmp(x, kP) >= 0) return false;
+    U256 x3 = mod_mul(mod_sqr(x, kP), x, kP);
+    U256 rhs = mod_add(mod_sub(x3, mod_mul(kThree, x, kP), kP), kB, kP);
+    U256 y = mod_pow(rhs, kSqrtExp, kP);
+    if (cmp(mod_sqr(y, kP), rhs) != 0) return false;
+    U256 neg_y = mod_neg(y, kP);
+    if (len == 32) {
+      // RFC 6090 / _ccec_compact_import_pub: choose min(y, p - y).
+      if (cmp(y, neg_y) > 0) y = neg_y;
+    } else {
+      uint64_t want_odd = (pub[0] == 0x03) ? 1ULL : 0ULL;
+      if ((y.w[0] & 1ULL) != want_odd) y = neg_y;
+    }
+    *x_out = x;
+    *y_out = y;
+    return true;
+  }
+  return false;
+}
+
+void export_uncompressed(const U256& x, const U256& y, uint8_t out65[65]) {
+  out65[0] = 0x04;
+  to_be(x, out65 + 1);
+  to_be(y, out65 + 33);
+}
+
+// Encode big-endian 32-byte positive integer as minimal ASN.1 DER INTEGER (tag 0x02).
+void append_der_uint256(const U256& val, std::vector<uint8_t>& out) {
+  uint8_t be[32];
+  to_be(val, be);
+  size_t first = 0;
+  while (first < 31 && be[first] == 0) ++first;
+  bool need_pad = (be[first] & 0x80u) != 0;
+  size_t len = (32 - first) + (need_pad ? 1 : 0);
+  out.push_back(0x02);
+  out.push_back(static_cast<uint8_t>(len));
+  if (need_pad) out.push_back(0x00);
+  out.insert(out.end(), be + first, be + 32);
+}
+
+// RFC 6979 deterministic ECDSA-P256 signature -> DER SEQUENCE { INTEGER r, INTEGER s }.
+bool ecdsa_sign_der(const U256& d, const uint8_t* digest, size_t digest_len,
+                    std::vector<uint8_t>& sig_der_out) {
+  if (is_zero(d) || cmp(d, kN) >= 0) return false;
+  uint8_t h1[32] = {};
+  if (digest_len >= 32) {
+    memcpy(h1, digest, 32);  // FIPS 186-4 leftmost 256 bits
+  } else if (digest_len > 0) {
+    memcpy(h1 + (32 - digest_len), digest, digest_len);
+  }
+  U256 z = reduce_mod_n(h1);
+  uint8_t x_be[32], z_be[32];
+  to_be(d, x_be);
+  to_be(z, z_be);
+
+  // RFC 6979 Section 3.2 (HMAC-SHA256).
+  uint8_t v[32], k_hmac[32];
+  memset(v, 0x01, 32);
+  memset(k_hmac, 0x00, 32);
+  uint8_t msg[32 + 1 + 32 + 32];
+  memcpy(msg, v, 32);
+  msg[32] = 0x00;
+  memcpy(msg + 33, x_be, 32);
+  memcpy(msg + 65, z_be, 32);
+  hmac_sha256(k_hmac, 32, msg, sizeof msg, k_hmac);
+  hmac_sha256(k_hmac, 32, v, 32, v);
+  memcpy(msg, v, 32);
+  msg[32] = 0x01;
+  hmac_sha256(k_hmac, 32, msg, sizeof msg, k_hmac);
+  hmac_sha256(k_hmac, 32, v, 32, v);
+
+  for (int iter = 0; iter < 32; ++iter) {
+    hmac_sha256(k_hmac, 32, v, 32, v);
+    U256 k = from_be(v);
+    if (!is_zero(k) && cmp(k, kN) < 0) {
+      U256 rx{}, ry{};
+      if (scalar_mul(k, kGx, kGy, &rx, &ry)) {
+        U256 r = rx;
+        if (cmp(r, kN) >= 0) raw_sub(r, kN, &r);
+        if (!is_zero(r)) {
+          U256 kinv = fn_inv(k);
+          U256 rd = mod_mul(r, d, kN);
+          U256 s = mod_mul(kinv, mod_add(z, rd, kN), kN);
+          if (!is_zero(s)) {
+            if (cmp(s, kHalfN) > 0) s = mod_sub(kN, s, kN);  // canonical low-S
+            std::vector<uint8_t> body;
+            body.reserve(70);
+            append_der_uint256(r, body);
+            append_der_uint256(s, body);
+            sig_der_out.clear();
+            sig_der_out.reserve(2 + body.size());
+            sig_der_out.push_back(0x30);
+            sig_der_out.push_back(static_cast<uint8_t>(body.size()));
+            sig_der_out.insert(sig_der_out.end(), body.begin(), body.end());
+            return true;
+          }
+        }
+      }
+    }
+    uint8_t retry[33];
+    memcpy(retry, v, 32);
+    retry[32] = 0x00;
+    hmac_sha256(k_hmac, 32, retry, 33, k_hmac);
+    hmac_sha256(k_hmac, 32, v, 32, v);
+  }
+  return false;
+}
+
+}  // namespace p256
+
+// ---------------------------------------------------------------------------
+// ASN.1 DER Helpers (AppleKeyStore ccder property list sets & TLVs)
+// ---------------------------------------------------------------------------
 void aks_class_kek(uint32_t cls_id, uint8_t kek[32], uint8_t iv[8]) {
   char info[32];
   snprintf(info, sizeof info, "aks-class-%u", cls_id);
-  const uint8_t* master = g_sep ? g_sep->aks_master : nullptr;
+  const uint8_t* master = (g_sep && g_sep->initialized)
+                              ? g_sep->aks_master
+                              : (g_local_fallback_sep.initialized ? g_local_fallback_sep.aks_master : nullptr);
   static const uint8_t kFallback[32] = {0x49, 0x44, 0x52, 0x4f, 0x49, 0x44};
   hkdf_sha256_32(reinterpret_cast<const uint8_t*>("iDroid-AKS-KEK"), 14,
                  master ? master : kFallback, 32, info, kek);
@@ -404,9 +934,6 @@ void aks_class_kek(uint32_t cls_id, uint8_t kek[32], uint8_t iv[8]) {
   iv[7] = static_cast<uint8_t>(cls_id);
 }
 
-// ---------------------------------------------------------------------------
-// Minimal ASN.1 DER SET of SEQUENCE { UTF8String key, value } decoder for logging
-// ---------------------------------------------------------------------------
 bool read_der_tlv(const uint8_t* p, size_t end, size_t* pos, uint8_t* tag,
                   const uint8_t** val, size_t* vlen) {
   if (*pos + 2 > end) return false;
@@ -427,48 +954,186 @@ bool read_der_tlv(const uint8_t* p, size_t end, size_t* pos, uint8_t* tag,
   return true;
 }
 
-std::string summarize_der_set(const std::string& raw) {
-  if (raw.empty()) return "{}";
-  const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
+void append_der_len(size_t len, std::vector<uint8_t>& out) {
+  if (len < 0x80u) {
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len <= 0xffu) {
+    out.push_back(0x81u);
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len <= 0xffffu) {
+    out.push_back(0x82u);
+    out.push_back(static_cast<uint8_t>(len >> 8));
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len <= 0xffffffu) {
+    out.push_back(0x83u);
+    out.push_back(static_cast<uint8_t>(len >> 16));
+    out.push_back(static_cast<uint8_t>(len >> 8));
+    out.push_back(static_cast<uint8_t>(len));
+  } else {
+    out.push_back(0x84u);
+    out.push_back(static_cast<uint8_t>(len >> 24));
+    out.push_back(static_cast<uint8_t>(len >> 16));
+    out.push_back(static_cast<uint8_t>(len >> 8));
+    out.push_back(static_cast<uint8_t>(len));
+  }
+}
+
+void append_der_tlv(uint8_t tag, const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+  out.push_back(tag);
+  append_der_len(len, out);
+  if (len && data) out.insert(out.end(), data, data + len);
+}
+
+std::vector<uint8_t> wrap_der_tlv(uint8_t tag, const uint8_t* data, size_t len) {
+  std::vector<uint8_t> out;
+  out.reserve(6 + len);
+  append_der_tlv(tag, data, len, out);
+  return out;
+}
+
+void append_der_int64(int64_t v, std::vector<uint8_t>& out) {
+  uint8_t be[8];
+  uint64_t u = static_cast<uint64_t>(v);
+  for (int i = 0; i < 8; ++i) be[i] = static_cast<uint8_t>(u >> (56 - 8 * i));
+  size_t first = 0;
+  if (v >= 0) {
+    while (first < 7 && be[first] == 0x00 && (be[first + 1] & 0x80u) == 0) ++first;
+  } else {
+    while (first < 7 && be[first] == 0xff && (be[first + 1] & 0x80u) != 0) ++first;
+  }
+  append_der_tlv(0x02, be + first, 8 - first, out);
+}
+
+std::vector<uint8_t> make_der_kv_raw(const char* key, const std::vector<uint8_t>& val_tlv) {
+  std::vector<uint8_t> body;
+  const size_t klen = strlen(key);
+  body.reserve(2 + klen + val_tlv.size());
+  append_der_tlv(0x0c, reinterpret_cast<const uint8_t*>(key), klen, body);
+  body.insert(body.end(), val_tlv.begin(), val_tlv.end());
+  return wrap_der_tlv(0x30, body.data(), body.size());
+}
+
+std::vector<uint8_t> make_der_kv_int(const char* key, int64_t v) {
+  std::vector<uint8_t> iv;
+  append_der_int64(v, iv);
+  return make_der_kv_raw(key, iv);
+}
+
+std::vector<uint8_t> make_der_kv_bytes(const char* key, const uint8_t* data, size_t len) {
+  return make_der_kv_raw(key, wrap_der_tlv(0x04, data, len));
+}
+
+// Canonicalize ASN.1 DER SET elements in ascending lexicographical byte order per X.690 11.6.
+std::vector<uint8_t> make_der_set(std::vector<std::vector<uint8_t>> elems) {
+  std::sort(elems.begin(), elems.end());
+  size_t total = 0;
+  for (const auto& e : elems) total += e.size();
+  std::vector<uint8_t> body;
+  body.reserve(total);
+  for (const auto& e : elems) body.insert(body.end(), e.begin(), e.end());
+  return wrap_der_tlv(0x31, body.data(), body.size());
+}
+
+struct DerField {
+  std::string key;
+  uint8_t vtag = 0;
+  const uint8_t* val = nullptr;
+  size_t vlen = 0;
+  const uint8_t* raw_tlv = nullptr;
+  size_t raw_tlv_len = 0;
+};
+
+bool parse_der_set(const uint8_t* data, size_t len, std::vector<DerField>* fields_out) {
+  fields_out->clear();
   size_t pos = 0;
   uint8_t tag = 0;
   const uint8_t* body = nullptr;
   size_t blen = 0;
-  if (!read_der_tlv(p, raw.size(), &pos, &tag, &body, &blen) || tag != 0x31) return "(non-SET)";
-  std::string out = "{";
+  if (!read_der_tlv(data, len, &pos, &tag, &body, &blen) || tag != 0x31) return false;
   size_t bpos = 0;
-  bool first = true;
   while (bpos < blen) {
     uint8_t stag = 0;
     const uint8_t* seq = nullptr;
     size_t slen = 0;
-    if (!read_der_tlv(body, blen, &bpos, &stag, &seq, &slen) || stag != 0x30) break;
+    if (!read_der_tlv(body, blen, &bpos, &stag, &seq, &slen) || stag != 0x30) return false;
     size_t spos = 0;
     uint8_t ktag = 0, vtag = 0;
     const uint8_t* kv = nullptr;
     const uint8_t* vv = nullptr;
     size_t klen = 0, vlen = 0;
-    if (!read_der_tlv(seq, slen, &spos, &ktag, &kv, &klen)) break;
-    if (!read_der_tlv(seq, slen, &spos, &vtag, &vv, &vlen)) break;
+    if (!read_der_tlv(seq, slen, &spos, &ktag, &kv, &klen)) return false;
+    const size_t v_tlv_start = spos;
+    if (!read_der_tlv(seq, slen, &spos, &vtag, &vv, &vlen)) return false;
+    DerField f;
+    if (ktag == 0x0c || ktag == 0x13 || ktag == 0x16) {
+      f.key.assign(reinterpret_cast<const char*>(kv), klen);
+    } else if (ktag == 0x02 && klen > 0 && klen <= 4) {
+      int64_t num = 0;
+      for (size_t i = 0; i < klen; ++i) num = (num << 8) | kv[i];
+      char buf[24];
+      snprintf(buf, sizeof buf, "#%lld", static_cast<long long>(num));
+      f.key = buf;
+    }
+    f.vtag = vtag;
+    f.val = vv;
+    f.vlen = vlen;
+    f.raw_tlv = seq + v_tlv_start;
+    f.raw_tlv_len = spos - v_tlv_start;
+    fields_out->push_back(std::move(f));
+  }
+  return true;
+}
+
+const DerField* find_field(const std::vector<DerField>& fields, const char* key) {
+  for (const auto& f : fields) {
+    if (f.key == key) return &f;
+  }
+  return nullptr;
+}
+
+bool field_int64(const std::vector<DerField>& fields, const char* key, int64_t* out) {
+  const DerField* f = find_field(fields, key);
+  if (!f || f->vtag != 0x02 || f->vlen == 0 || f->vlen > 8) return false;
+  int64_t v = (f->val[0] & 0x80u) ? -1 : 0;
+  for (size_t i = 0; i < f->vlen; ++i) v = (static_cast<uint64_t>(v) << 8) | f->val[i];
+  *out = v;
+  return true;
+}
+
+bool field_string(const std::vector<DerField>& fields, const char* key, std::string* out) {
+  const DerField* f = find_field(fields, key);
+  if (!f || (f->vtag != 0x0c && f->vtag != 0x04 && f->vtag != 0x13 && f->vtag != 0x16)) return false;
+  out->assign(reinterpret_cast<const char*>(f->val), f->vlen);
+  return true;
+}
+
+std::string summarize_der_set(const std::string& raw) {
+  if (raw.empty()) return "{}";
+  std::vector<DerField> fields;
+  if (!parse_der_set(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), &fields))
+    return "(non-SET)";
+  std::string out = "{";
+  bool first = true;
+  for (const auto& f : fields) {
     if (!first) out += ", ";
     first = false;
-    out.append(reinterpret_cast<const char*>(kv), klen);
+    out += f.key;
     out += "=";
-    if (vtag == 0x0c || vtag == 0x13 || vtag == 0x16) {
+    if (f.vtag == 0x0c || f.vtag == 0x13 || f.vtag == 0x16) {
       out += "\"";
-      out.append(reinterpret_cast<const char*>(vv), vlen);
+      out.append(reinterpret_cast<const char*>(f.val), f.vlen);
       out += "\"";
-    } else if (vtag == 0x02 && vlen > 0 && vlen <= 8) {
-      int64_t num = (vv[0] & 0x80u) ? -1 : 0;
-      for (size_t i = 0; i < vlen; ++i) num = (num << 8) | vv[i];
+    } else if (f.vtag == 0x02 && f.vlen > 0 && f.vlen <= 8) {
+      int64_t num = (f.val[0] & 0x80u) ? -1 : 0;
+      for (size_t i = 0; i < f.vlen; ++i) num = (static_cast<uint64_t>(num) << 8) | f.val[i];
       char nb[32];
       snprintf(nb, sizeof nb, "%lld", static_cast<long long>(num));
       out += nb;
-    } else if (vtag == 0x01 && vlen == 1) {
-      out += vv[0] ? "true" : "false";
+    } else if (f.vtag == 0x01 && f.vlen == 1) {
+      out += f.val[0] ? "true" : "false";
     } else {
       char nb[32];
-      snprintf(nb, sizeof nb, "<tag=0x%02x len=%zu>", vtag, vlen);
+      snprintf(nb, sizeof nb, "<tag=0x%02x len=%zu>", f.vtag, f.vlen);
       out += nb;
     }
   }
@@ -531,7 +1196,503 @@ bool write_output(const uint8_t* data, size_t len, uint32_t* inband_out, uint64_
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Virtual SEP RefKey & SystemKey Operations (sel = 43 _aks_operation)
+// ---------------------------------------------------------------------------
+struct RefKeyMaterial {
+  int64_t bc = 6;       // keyclass
+  int64_t kt = 1;       // key type: 1/10 = AES-256 symmetric, 4/5 = NIST P-256, 3/6 = 32B raw
+  uint8_t kid[16] = {};
+  uint8_t raw[32] = {}; // 32-byte symmetric key or big-endian P-256 private scalar d
+  uint8_t compact_pub[32] = {};
+  bool has_pub = false;
+};
+
+void derive_refkey_wrap_key(const uint8_t kid[16], int64_t bc, int64_t kt,
+                            uint8_t kek_out[32], uint8_t aad_out[24]) {
+  memcpy(aad_out, kid, 16);
+  uint32_t bc32 = static_cast<uint32_t>(bc);
+  uint32_t kt32 = static_cast<uint32_t>(kt);
+  for (int i = 0; i < 4; ++i) {
+    aad_out[16 + i] = static_cast<uint8_t>(bc32 >> (24 - 8 * i));
+    aad_out[20 + i] = static_cast<uint8_t>(kt32 >> (24 - 8 * i));
+  }
+  hmac_sha256(active_refkey_master(), 32, aad_out, 24, kek_out);
+}
+
+bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
+                    RefKeyMaterial* mat_out, std::vector<uint8_t>* outer_rk_set_out) {
+  RefKeyMaterial m;
+  m.bc = bc;
+  // securityd ks_crypt (0x1001aa1a4) passes kt = 0 for default symmetric wrap RefKeys.
+  m.kt = (req_kt == 0) ? 1 : req_kt;
+  uint8_t seed[32];
+  if (!fill_random(m.kid, 16) || !fill_random(seed, 32)) return false;
+
+  if (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8) {
+    p256::U256 d{}, qx{}, qy{};
+    p256::derive_scalar_from_seed(seed, &d);
+    p256::normalize_compact_keypair(&d, &qx, &qy);
+    p256::to_be(d, m.raw);
+    p256::to_be(qx, m.compact_pub);
+    m.has_pub = true;
+  } else {
+    memcpy(m.raw, seed, 32);
+    m.has_pub = false;
+  }
+
+  uint8_t kek[32], aad[24], iv[12];
+  if (!fill_random(iv, 12)) return false;
+  derive_refkey_wrap_key(m.kid, m.bc, m.kt, kek, aad);
+  uint8_t wk[12 + 32 + 16];
+  memcpy(wk, iv, 12);
+  aes_gcm_encrypt(kek, 32, iv, 12, aad, 24, m.raw, 32, wk + 12, wk + 44);
+
+  std::vector<std::vector<uint8_t>> inner_elems;
+  inner_elems.push_back(make_der_kv_int("bc", m.bc));
+  inner_elems.push_back(make_der_kv_int("kt", m.kt));
+  inner_elems.push_back(make_der_kv_int("kv", 1));
+  inner_elems.push_back(make_der_kv_bytes("kid", m.kid, 16));
+  inner_elems.push_back(make_der_kv_bytes("wk", wk, sizeof wk));
+  if (m.has_pub) {
+    // Verified AppleKeyStore +0x367c: P-256 'pub' MUST be 32-byte RFC 6090 compact X.
+    inner_elems.push_back(make_der_kv_bytes("pub", m.compact_pub, 32));
+  }
+  if (ed_field && ed_field->vlen > 0) {
+    inner_elems.push_back(make_der_kv_bytes("ed", ed_field->val, ed_field->vlen));
+  }
+  std::vector<uint8_t> inner_set = make_der_set(std::move(inner_elems));
+  *outer_rk_set_out = make_der_set({make_der_kv_raw("rk", inner_set)});
+  if (mat_out) *mat_out = m;
+  return true;
+}
+
+bool unwrap_ref_key_set(const std::vector<DerField>& rk_fields, RefKeyMaterial* mat_out) {
+  const DerField* kid_f = find_field(rk_fields, "kid");
+  const DerField* wk_f = find_field(rk_fields, "wk");
+  if (!kid_f || !wk_f || kid_f->vlen != 16 || wk_f->vlen != (12 + 32 + 16)) return false;
+
+  RefKeyMaterial m;
+  if (!field_int64(rk_fields, "bc", &m.bc)) m.bc = 6;
+  if (!field_int64(rk_fields, "kt", &m.kt)) m.kt = 1;
+  memcpy(m.kid, kid_f->val, 16);
+
+  uint8_t kek[32], aad[24];
+  derive_refkey_wrap_key(m.kid, m.bc, m.kt, kek, aad);
+  if (!aes_gcm_decrypt(kek, 32, wk_f->val, 12, aad, 24,
+                       wk_f->val + 12, 32, wk_f->val + 44, m.raw)) {
+    return false;
+  }
+  const DerField* pub_f = find_field(rk_fields, "pub");
+  if (pub_f && pub_f->vlen == 32) {
+    memcpy(m.compact_pub, pub_f->val, 32);
+    m.has_pub = true;
+  }
+  *mat_out = m;
+  return true;
+}
+
+bool extract_ref_key(const std::vector<DerField>& req_fields, RefKeyMaterial* mat_out) {
+  const DerField* rk_f = find_field(req_fields, "rk");
+  if (!rk_f) return false;
+  std::vector<DerField> sub;
+  if (rk_f->vtag == 0x31) {
+    if (!parse_der_set(rk_f->raw_tlv, rk_f->raw_tlv_len, &sub)) return false;
+  } else if (rk_f->vtag == 0x04) {
+    if (!parse_der_set(rk_f->val, rk_f->vlen, &sub)) return false;
+  } else {
+    return false;
+  }
+  if (unwrap_ref_key_set(sub, mat_out)) return true;
+  // Also accept an outer {'rk': inner_set} envelope if caller passed the whole 'oc' blob.
+  const DerField* inner = find_field(sub, "rk");
+  if (!inner) return false;
+  std::vector<DerField> inner_fields;
+  if (inner->vtag == 0x31 && parse_der_set(inner->raw_tlv, inner->raw_tlv_len, &inner_fields))
+    return unwrap_ref_key_set(inner_fields, mat_out);
+  if (inner->vtag == 0x04 && parse_der_set(inner->val, inner->vlen, &inner_fields))
+    return unwrap_ref_key_set(inner_fields, mat_out);
+  return false;
+}
+
+// Unwrap an optional single DER OCTET STRING (0x04) wrapper if present and exact-length.
+void unwrap_optional_octet_string(const uint8_t* in, size_t in_len,
+                                  const uint8_t** out_ptr, size_t* out_len) {
+  size_t pos = 0;
+  uint8_t tag = 0;
+  const uint8_t* val = nullptr;
+  size_t vlen = 0;
+  if (read_der_tlv(in, in_len, &pos, &tag, &val, &vlen) && pos == in_len && tag == 0x04) {
+    *out_ptr = val;
+    *out_len = vlen;
+    return;
+  }
+  *out_ptr = in;
+  *out_len = in_len;
+}
+
+void derive_refkey_sym_aead_key(const RefKeyMaterial& m, uint8_t key_out[32]) {
+  if (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8) {
+    hkdf_sha256_32(m.kid, 16, m.raw, 32, "iDroid-vSEP-EC-SymWrap", key_out);
+  } else {
+    memcpy(key_out, m.raw, 32);
+  }
+}
+
+bool refkey_sym_encrypt_tlv(const RefKeyMaterial& m, const uint8_t* pt, size_t pt_len,
+                            std::vector<uint8_t>* tlv_out) {
+  uint8_t key[32], iv[12];
+  if (!fill_random(iv, 12)) return false;
+  derive_refkey_sym_aead_key(m, key);
+  std::vector<uint8_t> blob(12 + pt_len + 16);
+  memcpy(blob.data(), iv, 12);
+  aes_gcm_encrypt(key, 32, iv, 12, nullptr, 0, pt, pt_len,
+                  blob.data() + 12, blob.data() + 12 + pt_len);
+  *tlv_out = wrap_der_tlv(0x04, blob.data(), blob.size());
+  return true;
+}
+
+bool refkey_sym_decrypt_tlv(const RefKeyMaterial& m, const DerField& d_field,
+                            std::vector<uint8_t>* tlv_out) {
+  uint8_t key[32];
+  derive_refkey_sym_aead_key(m, key);
+
+  // Support DER SET {'pd', 'tag', ['iv']} as well as OCTET STRING <12B_iv || ct || 16B_tag>.
+  if (d_field.vtag == 0x31) {
+    std::vector<DerField> sub;
+    if (!parse_der_set(d_field.raw_tlv, d_field.raw_tlv_len, &sub)) return false;
+    const DerField* pd = find_field(sub, "pd");
+    const DerField* tag = find_field(sub, "tag");
+    const DerField* iv = find_field(sub, "iv");
+    if (!pd || !tag || tag->vlen != 16) return false;
+    static constexpr uint8_t kZeroIv[12] = {};
+    const uint8_t* iv_p = (iv && iv->vlen > 0) ? iv->val : kZeroIv;
+    const size_t iv_l = (iv && iv->vlen > 0) ? iv->vlen : 12;
+    std::vector<uint8_t> pt(pd->vlen);
+    if (!aes_gcm_decrypt(key, 32, iv_p, iv_l, nullptr, 0, pd->val, pd->vlen, tag->val, pt.data()))
+      return false;
+    *tlv_out = wrap_der_tlv(0x04, pt.data(), pt.size());
+    return true;
+  }
+
+  const uint8_t* blob = nullptr;
+  size_t blen = 0;
+  unwrap_optional_octet_string(d_field.val, d_field.vlen, &blob, &blen);
+  if (blen < 12 + 16) return false;
+  const size_t ct_len = blen - 28;
+  std::vector<uint8_t> pt(ct_len);
+  if (!aes_gcm_decrypt(key, 32, blob, 12, nullptr, 0,
+                       blob + 12, ct_len, blob + 12 + ct_len, pt.data())) {
+    return false;
+  }
+  *tlv_out = wrap_der_tlv(0x04, pt.data(), pt.size());
+  return true;
+}
+
+// Apple SEP ECIES (kSecKeyAlgorithmECIESEncryptionCofactorVariableIVX963SHA256AESGCM):
+// Wire format: 65B uncompressed ephemeral pubkey (04||X||Y) || AES-128-GCM ct || 16B tag.
+bool ecies_encrypt_raw(const uint8_t* peer_pub, size_t peer_pub_len,
+                       const uint8_t* pt, size_t pt_len,
+                       const uint8_t* sinfo1, size_t sinfo1_len,
+                       const uint8_t* sinfo2, size_t sinfo2_len,
+                       std::vector<uint8_t>* out) {
+  p256::U256 px{}, py{};
+  if (!p256::import_public_key(peer_pub, peer_pub_len, &px, &py)) return false;
+  uint8_t seed[32];
+  if (!fill_random(seed, 32)) return false;
+  p256::U256 eph_d{}, eph_x{}, eph_y{}, sx{}, sy{};
+  p256::derive_scalar_from_seed(seed, &eph_d);
+  if (!p256::scalar_mul(eph_d, p256::kGx, p256::kGy, &eph_x, &eph_y)) return false;
+  if (!p256::scalar_mul(eph_d, px, py, &sx, &sy)) return false;
+
+  uint8_t eph_pub[65], shared_x[32], kdf[32];
+  p256::export_uncompressed(eph_x, eph_y, eph_pub);
+  p256::to_be(sx, shared_x);
+  x963_kdf_sha256_32(shared_x, eph_pub, 65, sinfo1, sinfo1_len, kdf);
+
+  out->resize(65 + pt_len + 16);
+  memcpy(out->data(), eph_pub, 65);
+  aes_gcm_encrypt(kdf, 16, kdf + 16, 16, sinfo2, sinfo2_len,
+                  pt, pt_len, out->data() + 65, out->data() + 65 + pt_len);
+  return true;
+}
+
+bool ecies_decrypt_raw(const p256::U256& priv_d,
+                       const uint8_t* msg, size_t msg_len,
+                       const uint8_t* sinfo1, size_t sinfo1_len,
+                       const uint8_t* sinfo2, size_t sinfo2_len,
+                       std::vector<uint8_t>* pt_out) {
+  if (msg_len < 65 + 16) return false;
+  p256::U256 ex{}, ey{}, sx{}, sy{};
+  if (!p256::import_public_key(msg, 65, &ex, &ey)) return false;
+  if (!p256::scalar_mul(priv_d, ex, ey, &sx, &sy)) return false;
+
+  uint8_t shared_x[32], kdf[32];
+  p256::to_be(sx, shared_x);
+  const size_t ct_len = msg_len - 65 - 16;
+  const uint8_t* ct = msg + 65;
+  const uint8_t* tag = msg + 65 + ct_len;
+  pt_out->resize(ct_len);
+
+  // 1) CofactorVariableIV (SEP default: eph_pub_65 || SharedInfo1 -> 16B key + 16B IV).
+  x963_kdf_sha256_32(shared_x, msg, 65, sinfo1, sinfo1_len, kdf);
+  if (aes_gcm_decrypt(kdf, 16, kdf + 16, 16, sinfo2, sinfo2_len, ct, ct_len, tag, pt_out->data()))
+    return true;
+
+  // 2) StandardVariableIV (SharedInfo1 only -> 16B key + 16B IV).
+  x963_kdf_sha256_32(shared_x, sinfo1, sinfo1_len, nullptr, 0, kdf);
+  if (aes_gcm_decrypt(kdf, 16, kdf + 16, 16, sinfo2, sinfo2_len, ct, ct_len, tag, pt_out->data()))
+    return true;
+
+  // 3) Standard 16-byte all-zero IV fallback.
+  static constexpr uint8_t kZeroIv16[16] = {};
+  if (aes_gcm_decrypt(kdf, 16, kZeroIv16, 16, sinfo2, sinfo2_len, ct, ct_len, tag, pt_out->data()))
+    return true;
+
+  return false;
+}
+
+void extract_ecies_params(const std::vector<DerField>& req_fields,
+                          const uint8_t** in_s1, size_t* in_s1_len,
+                          const uint8_t** in_s2, size_t* in_s2_len,
+                          const uint8_t** out_s1, size_t* out_s1_len,
+                          const uint8_t** out_s2, size_t* out_s2_len) {
+  *in_s1 = *in_s2 = *out_s1 = *out_s2 = nullptr;
+  *in_s1_len = *in_s2_len = *out_s1_len = *out_s2_len = 0;
+  // aks_params encodes integer keys 10..13 inside key 'p' (or top-level).
+  const std::vector<DerField>* bag = &req_fields;
+  std::vector<DerField> p_sub;
+  const DerField* pf = find_field(req_fields, "p");
+  if (pf && pf->vtag == 0x31 && parse_der_set(pf->raw_tlv, pf->raw_tlv_len, &p_sub)) {
+    bag = &p_sub;
+  }
+  if (const DerField* f = find_field(*bag, "#10")) { *in_s1 = f->val; *in_s1_len = f->vlen; }
+  if (const DerField* f = find_field(*bag, "#11")) { *in_s2 = f->val; *in_s2_len = f->vlen; }
+  if (const DerField* f = find_field(*bag, "#12")) { *out_s1 = f->val; *out_s1_len = f->vlen; }
+  if (const DerField* f = find_field(*bag, "#13")) { *out_s2 = f->val; *out_s2_len = f->vlen; }
+}
+
+void derive_system_key(int64_t skt, int64_t skg, p256::U256* d_out,
+                       p256::U256* qx_out, p256::U256* qy_out) {
+  char info[64];
+  int n = snprintf(info, sizeof info, "iDroid-vSEP-SysKey-%lld-%lld",
+                   static_cast<long long>(skt), static_cast<long long>(skg));
+  uint8_t seed[32];
+  hmac_sha256(active_refkey_master(), 32, info, static_cast<size_t>(n > 0 ? n : 0), seed);
+  p256::derive_scalar_from_seed(seed, d_out);
+  p256::scalar_mul(*d_out, p256::kGx, p256::kGy, qx_out, qy_out);
+}
+
+bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_bytes) {
+  static constexpr uint8_t kEmptySet[] = {0x31, 0x00};
+  std::vector<DerField> fields;
+  if (inband.empty() ||
+      !parse_der_set(reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), &fields)) {
+    out_bytes->assign(kEmptySet, kEmptySet + sizeof kEmptySet);
+    return true;
+  }
+  std::string op;
+  if (!field_string(fields, "o", &op)) {
+    out_bytes->assign(kEmptySet, kEmptySet + sizeof kEmptySet);
+    return true;
+  }
+
+  // 1) 'oc': _aks_ref_key_create
+  if (op == "oc") {
+    int64_t bc = 6, kt = 1;
+    field_int64(fields, "bc", &bc);
+    field_int64(fields, "kt", &kt);
+    return create_ref_key(bc, kt, find_field(fields, "ed"), nullptr, out_bytes);
+  }
+
+  // 2) 'osgn': _aks_ref_key_sign -> ASN.1 OCTET STRING (0x04) wrapping DER ECDSA sig
+  if (op == "osgn") {
+    RefKeyMaterial m;
+    const DerField* df = find_field(fields, "d");
+    if (!df || !extract_ref_key(fields, &m)) return false;
+    p256::U256 d = p256::from_be(m.raw);
+    std::vector<uint8_t> sig_der;
+    if (!p256::ecdsa_sign_der(d, df->val, df->vlen, sig_der)) return false;
+    *out_bytes = wrap_der_tlv(0x04, sig_der.data(), sig_der.size());
+    return true;
+  }
+
+  // 3) 'ock': _aks_ref_key_compute_key -> ASN.1 OCTET STRING (0x04 0x20 <32B shared_X>)
+  if (op == "ock") {
+    RefKeyMaterial m;
+    const DerField* pf = find_field(fields, "pub");
+    if (!pf) pf = find_field(fields, "d");
+    if (!pf || !extract_ref_key(fields, &m)) return false;
+    const uint8_t* pub_bytes = nullptr;
+    size_t pub_len = 0;
+    unwrap_optional_octet_string(pf->val, pf->vlen, &pub_bytes, &pub_len);
+    p256::U256 px{}, py{}, sx{}, sy{};
+    if (!p256::import_public_key(pub_bytes, pub_len, &px, &py)) return false;
+    p256::U256 d = p256::from_be(m.raw);
+    if (!p256::scalar_mul(d, px, py, &sx, &sy)) return false;
+    uint8_t shared_x[32];
+    p256::to_be(sx, shared_x);
+    *out_bytes = wrap_der_tlv(0x04, shared_x, 32);
+    return true;
+  }
+
+  // 4) 'oe' / 'ow': _aks_ref_key_encrypt / _aks_ref_key_wrap -> ASN.1 OCTET STRING (0x04)
+  if (op == "oe" || op == "ow") {
+    RefKeyMaterial m;
+    const DerField* df = find_field(fields, "d");
+    if (!df || !extract_ref_key(fields, &m)) return false;
+    return refkey_sym_encrypt_tlv(m, df->val, df->vlen, out_bytes);
+  }
+
+  // 5) 'od' / 'ouw': _aks_ref_key_decrypt / _aks_ref_key_unwrap -> ASN.1 OCTET STRING (0x04)
+  if (op == "od" || op == "ouw") {
+    RefKeyMaterial m;
+    const DerField* df = find_field(fields, "d");
+    if (!df || !extract_ref_key(fields, &m)) return false;
+    return refkey_sym_decrypt_tlv(m, *df, out_bytes);
+  }
+
+  // 6) 'ocwe' / 'ocww': create_and_encrypt / create_and_wrap -> SEQUENCE { OCTET_STRING(rk), OCTET_STRING(tlv) }
+  if (op == "ocwe" || op == "ocww") {
+    int64_t bc = 6, kt = 1;
+    field_int64(fields, "bc", &bc);
+    field_int64(fields, "kt", &kt);
+    const DerField* df = find_field(fields, "d");
+    if (!df) return false;
+    RefKeyMaterial m;
+    std::vector<uint8_t> rk_set, enc_tlv;
+    if (!create_ref_key(bc, kt, find_field(fields, "ed"), &m, &rk_set)) return false;
+    if (!refkey_sym_encrypt_tlv(m, df->val, df->vlen, &enc_tlv)) return false;
+    std::vector<uint8_t> seq_body;
+    append_der_tlv(0x04, rk_set.data(), rk_set.size(), seq_body);
+    append_der_tlv(0x04, enc_tlv.data(), enc_tlv.size(), seq_body);
+    *out_bytes = wrap_der_tlv(0x30, seq_body.data(), seq_body.size());
+    return true;
+  }
+
+  // 7) 'oece' / 'oecd' / 'oect': ECIES encrypt / decrypt / transcode -> RAW bytes (no 0x04 wrapper)
+  if (op == "oece" || op == "oecd" || op == "oect") {
+    const DerField* df = find_field(fields, "d");
+    if (!df) return false;
+    const uint8_t *in_s1, *in_s2, *out_s1, *out_s2;
+    size_t in_s1_len, in_s2_len, out_s1_len, out_s2_len;
+    extract_ecies_params(fields, &in_s1, &in_s1_len, &in_s2, &in_s2_len,
+                         &out_s1, &out_s1_len, &out_s2, &out_s2_len);
+    if (op == "oece") {
+      const DerField* pf = find_field(fields, "pub");
+      uint8_t fallback_pub[32];
+      const uint8_t* pub_ptr = nullptr;
+      size_t pub_len = 0;
+      if (pf && pf->vlen > 0) {
+        unwrap_optional_octet_string(pf->val, pf->vlen, &pub_ptr, &pub_len);
+      } else {
+        RefKeyMaterial m;
+        if (!extract_ref_key(fields, &m) || !m.has_pub) return false;
+        memcpy(fallback_pub, m.compact_pub, 32);
+        pub_ptr = fallback_pub;
+        pub_len = 32;
+      }
+      return ecies_encrypt_raw(pub_ptr, pub_len, df->val, df->vlen,
+                               in_s1, in_s1_len, in_s2, in_s2_len, out_bytes);
+    }
+    RefKeyMaterial m;
+    if (!extract_ref_key(fields, &m)) return false;
+    p256::U256 priv_d = p256::from_be(m.raw);
+    if (op == "oecd") {
+      return ecies_decrypt_raw(priv_d, df->val, df->vlen,
+                               in_s1, in_s1_len, in_s2, in_s2_len, out_bytes);
+    }
+    // 'oect' (recryptData:attributes:error:): decrypt with 'rk', re-encrypt to 'pub'.
+    const DerField* pf = find_field(fields, "pub");
+    if (!pf || pf->vlen == 0) return false;
+    const uint8_t* pub_ptr = nullptr;
+    size_t pub_len = 0;
+    unwrap_optional_octet_string(pf->val, pf->vlen, &pub_ptr, &pub_len);
+    std::vector<uint8_t> pt;
+    if (!ecies_decrypt_raw(priv_d, df->val, df->vlen,
+                           in_s1, in_s1_len, in_s2, in_s2_len, &pt)) {
+      return false;
+    }
+    return ecies_encrypt_raw(pub_ptr, pub_len, pt.data(), pt.size(),
+                             out_s1, out_s1_len, out_s2, out_s2_len, out_bytes);
+  }
+
+  // 8) 'oskgp' / 'osks' / 'skck': System Key operations -> RAW bytes (no 0x04 wrapper!)
+  if (op == "oskgp" || op == "osks" || op == "skck") {
+    int64_t skt = 1, skg = 0;
+    field_int64(fields, "skt", &skt);
+    field_int64(fields, "skg", &skg);
+    p256::U256 d{}, qx{}, qy{};
+    derive_system_key(skt, skg, &d, &qx, &qy);
+    if (op == "oskgp") {
+      out_bytes->resize(65);
+      p256::export_uncompressed(qx, qy, out_bytes->data());
+      return true;
+    }
+    const DerField* df = find_field(fields, "d");
+    if (!df && op == "skck") df = find_field(fields, "pub");
+    if (!df) return false;
+    if (op == "osks") {
+      return p256::ecdsa_sign_der(d, df->val, df->vlen, *out_bytes);
+    }
+    // 'skck'
+    const uint8_t* pub_ptr = nullptr;
+    size_t pub_len = 0;
+    unwrap_optional_octet_string(df->val, df->vlen, &pub_ptr, &pub_len);
+    p256::U256 px{}, py{}, sx{}, sy{};
+    if (!p256::import_public_key(pub_ptr, pub_len, &px, &py)) return false;
+    if (!p256::scalar_mul(d, px, py, &sx, &sy)) return false;
+    out_bytes->resize(32);
+    p256::to_be(sx, out_bytes->data());
+    return true;
+  }
+
+  // 9) 'ogss': SIK / system key collection status -> DER SET {'ss': 1}
+  if (op == "ogss") {
+    *out_bytes = make_der_set({make_der_kv_int("ss", 1)});
+    return true;
+  }
+
+  // 10) Attestation & certification ops ('oa', 'osa', 'oga', 'oska', 'oskc', 'osc')
+  if (op == "oa" || op == "osa" || op == "oga" || op == "oska" || op == "oskc" || op == "osc") {
+    p256::U256 d{}, qx{}, qy{};
+    derive_system_key(2, 0, &d, &qx, &qy);
+    uint8_t digest[32];
+    sha256_once(inband.data(), inband.size(), digest);
+    std::vector<uint8_t> sig_der;
+    if (!p256::ecdsa_sign_der(d, digest, 32, sig_der)) return false;
+    *out_bytes = wrap_der_tlv(0x04, sig_der.data(), sig_der.size());
+    return true;
+  }
+
+  // 11) Lifecycle no-ops ('odel', 'osko', 'ovk', 'oiko', etc.) -> empty DER SET {0x31, 0x00}
+  out_bytes->assign(kEmptySet, kEmptySet + sizeof kEmptySet);
+  return true;
+}
+
+void derive_all_from_seed(SepShm* target, const uint8_t* uuid_bytes, size_t uuid_len,
+                          const char* machine, const char* board) {
+  hkdf_sha256_32(uuid_bytes, uuid_len, target->root_seed, sizeof target->root_seed,
+                 "iDroid-vSEP-UID-v1", target->uid_key);
+  hkdf_sha256_32(reinterpret_cast<const uint8_t*>(machine), strlen(machine),
+                 reinterpret_cast<const uint8_t*>(board), strlen(board),
+                 "iDroid-vSEP-GID-v1", target->gid_key);
+  hkdf_sha256_32(uuid_bytes, uuid_len, target->root_seed, sizeof target->root_seed,
+                 "iDroid-vSEP-AKS-v1", target->aks_master);
+  hkdf_sha256_32(uuid_bytes, uuid_len, target->root_seed, sizeof target->root_seed,
+                 "iDroid-vSEP-RefKey-v1", target->refkey_master);
+  target->initialized = 1;
+}
+
 }  // namespace
+
+void init_for_test(const uint8_t seed[64]) {
+  static const uint8_t kTestUuid[16] = {
+      0x97, 0x8f, 0x6d, 0xe3, 0xc2, 0x53, 0x47, 0xc3,
+      0x99, 0x33, 0xfb, 0xb4, 0x50, 0xbf, 0x8d, 0x84};
+  memcpy(g_local_fallback_sep.root_seed, seed, 64);
+  derive_all_from_seed(&g_local_fallback_sep, kTestUuid, sizeof kTestUuid, "iPad14,5", "J620AP");
+}
 
 void init() {
   if (g_sep) return;
@@ -552,7 +1713,6 @@ void init() {
     }
     if (!loaded) {
       if (fill_random(g_sep->root_seed, sizeof g_sep->root_seed)) {
-        // Ensure parent dir exists.
         char dir[path::kMax];
         if (path::resolve("/private/var/idroid", true, dir) == 0) mkdir(dir, 0755);
         std::string tmp_path = std::string(hbuf) + ".tmp";
@@ -574,16 +1734,7 @@ void init() {
 
   const auto& id = identity::get();
   const auto& sb = identity::smbios();
-  hkdf_sha256_32(sb.uuid_bytes, sizeof sb.uuid_bytes, g_sep->root_seed, sizeof g_sep->root_seed,
-                 "iDroid-vSEP-UID-v1", g_sep->uid_key);
-  hkdf_sha256_32(reinterpret_cast<const uint8_t*>(id.machine), strlen(id.machine),
-                 reinterpret_cast<const uint8_t*>(id.board), strlen(id.board),
-                 "iDroid-vSEP-GID-v1", g_sep->gid_key);
-  hkdf_sha256_32(sb.uuid_bytes, sizeof sb.uuid_bytes, g_sep->root_seed, sizeof g_sep->root_seed,
-                 "iDroid-vSEP-AKS-v1", g_sep->aks_master);
-  hkdf_sha256_32(sb.uuid_bytes, sizeof sb.uuid_bytes, g_sep->root_seed, sizeof g_sep->root_seed,
-                 "iDroid-vSEP-RefKey-v1", g_sep->refkey_master);
-  g_sep->initialized = 1;
+  derive_all_from_seed(g_sep, sb.uuid_bytes, sizeof sb.uuid_bytes, id.machine, id.board);
 
   logf("ikernel: vSEP initialized (%s persisted=%d uid=%02x%02x%02x%02x..)",
        id.machine, loaded ? 1 : 0,
@@ -603,10 +1754,14 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
   *ret_out = kIOReturnSuccess;
   switch (selector) {
     case 0:  // AppleKeyStoreUserClient::open
+      *inband_out = 0;
+      *ool_written = 0;
       return true;
 
-    case 7:  // aks_get_lock_state(handle) -> flags (no_passcode=2 | been_unlocked=4)
-      if (scalar_out >= 1) oscal[0] = 2 | 4;
+    case 7:  // aks_get_lock_state(handle) -> AKSIdentity.State (0xc006: noPin|beenUnlocked|seHealthy|seBeenUnlocked)
+      if (scalar_out >= 1) oscal[0] = kAksUnlockedDeviceState;
+      *inband_out = 0;
+      *ool_written = 0;
       return true;
 
     case 10: {  // aks_wrap_key(key, class, handle) -> wrapped key (+8B), class
@@ -630,12 +1785,12 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
           return true;
         }
       } else {
-        // Non-8-byte-aligned key: fall back to typed envelope.
         uint32_t env[2] = {kLegacyWrappedKeyMagic, cls_id};
         memcpy(obytes.data(), env, 8);
         memcpy(obytes.data() + 8, inband.data(), inband.size());
       }
       *inband_out = static_cast<uint32_t>(out_len);
+      *ool_written = 0;
       if (scalar_out >= 1) oscal[0] = cls_id;
       return true;
     }
@@ -651,7 +1806,6 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
         *ret_out = kIOReturnNoSpace;
         return true;
       }
-      // 1) Backwards-compatible unwrap for existing pre-vSEP Keychain items on disk.
       uint32_t env[2] = {};
       memcpy(env, inband.data(), 8);
       if (env[0] == kLegacyWrappedKeyMagic) {
@@ -660,10 +1814,10 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
           return true;
         }
         *inband_out = static_cast<uint32_t>(pt_len);
+        *ool_written = 0;
         obytes.assign(inband.begin() + 8, inband.end());
         return true;
       }
-      // 2) RFC 3394 AES-256 Key Unwrap with per-class KEK and IV verification.
       if (inband.size() >= 24 && (inband.size() % 8) == 0) {
         uint8_t kek[32], iv[8];
         aks_class_kek(cls_wanted, kek, iv);
@@ -671,6 +1825,7 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
         if (aes256_key_unwrap(kek, iv, reinterpret_cast<const uint8_t*>(inband.data()),
                               inband.size(), pt.data())) {
           *inband_out = static_cast<uint32_t>(pt_len);
+          *ool_written = 0;
           obytes = std::move(pt);
           return true;
         }
@@ -682,37 +1837,51 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
     case 14:   // aks_get_system() -> device keybag handle (0)
     case 107:  // aks_get_lock_mode / system handle query -> 0
       if (scalar_out >= 1) oscal[0] = 0;
+      *inband_out = 0;
+      *ool_written = 0;
       return true;
 
-    case 17: {  // aks_get_device_state(handle) -> DER SET {"sls": 3}
-      static constexpr uint8_t kState[] = {
-          0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3,
+    case 17:    // _aks_get_device_state(handle) -> DER SET {"sls": 3, "ss": 0xc006}
+    case 35: {  // _aks_get_extended_device_state(handle) -> DER SET {"sls": 3, "ss": 0xc006}
+      // Verified AppleKeyStore _get_device_state (+0x16c4..+0x1820): decodes 'ss' into out->state
+      // (checked by MKBDeviceUnlockedSinceBoot / CoreCDP SignInValidateCDP) and 'sls' into out->lock_state.
+      static constexpr uint8_t kUnlockedState[] = {
+          0x31, 21,
+          0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, kAksLockStateDisabled,
+          0x30, 9, 0x0c, 2, 's', 's', 0x02, 3, 0x00, 0xc0, 0x06,
       };
       if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
         *ret_out = kIOReturnBadArgument;
         return true;
       }
-      return write_output(kState, sizeof kState, inband_out, ool_addr, ool_out, ool_written,
-                          obytes, ret_out);
+      return write_output(kUnlockedState, sizeof kUnlockedState, inband_out, ool_addr, ool_out,
+                          ool_written, obytes, ret_out);
     }
 
-    case 31:    // aks_get_bag_info / configuration (profiled, PasscodeAndBiometrics)
-    case 35: {  // aks_get_extended_device_state(handle) -> DER SET {"sls": 3, "lks": 6}
-      static constexpr uint8_t kExtState[] = {
-          0x31, 20,
-          0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3,
-          0x30, 8, 0x0c, 3, 'l', 'k', 's', 0x02, 1, 6,
+    case 26:  // aks_assert_hold(handle, type, timeout)
+    case 27:  // aks_assert_drop(handle, type)
+      *inband_out = 0;
+      *ool_written = 0;
+      return true;
+
+    case 31: {  // _aks_get_configuration(handle) -> DER SET {"bd": 0, "cf": 0, "gp": 0, "mua": 10}
+      // Verified AppleKeyStore _aks_get_configuration (+0x45a0..+0x471c).
+      static constexpr uint8_t kConfig[] = {
+          0x31, 37,
+          0x30, 7, 0x0c, 2, 'b', 'd', 0x02, 1, 0,
+          0x30, 7, 0x0c, 2, 'c', 'f', 0x02, 1, 0,
+          0x30, 7, 0x0c, 2, 'g', 'p', 0x02, 1, 0,
+          0x30, 8, 0x0c, 3, 'm', 'u', 'a', 0x02, 1, 10,
       };
       if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
         *ret_out = kIOReturnBadArgument;
         return true;
       }
-      return write_output(kExtState, sizeof kExtState, inband_out, ool_addr, ool_out, ool_written,
+      return write_output(kConfig, sizeof kConfig, inband_out, ool_addr, ool_out, ool_written,
                           obytes, ret_out);
     }
 
-    case 43: {  // aks_operation(handle, DER SET) — return empty DER SET
-      static constexpr uint8_t kEmptySet[] = {0x31, 0x00};
+    case 43: {  // _aks_operation(handle, DER SET)
       if (log_on(Log::kMissing)) {
         std::string summary = summarize_der_set(inband);
         logf("ikernel: vSEP AppleKeyStore(%s pid %d) sel=43(aks_op) handle=%lld der=%s ool_out=%llu",
@@ -720,7 +1889,14 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
              scalars.empty() ? 0LL : static_cast<long long>(scalars[0]),
              summary.c_str(), static_cast<unsigned long long>(ool_out));
       }
-      return write_output(kEmptySet, sizeof kEmptySet, inband_out, ool_addr, ool_out, ool_written,
+      std::vector<uint8_t> out;
+      if (!handle_aks_operation(inband, &out)) {
+        *inband_out = 0;
+        *ool_written = 0;
+        *ret_out = kIOReturnBadArgument;
+        return true;
+      }
+      return write_output(out.data(), out.size(), inband_out, ool_addr, ool_out, ool_written,
                           obytes, ret_out);
     }
 
@@ -738,6 +1914,8 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
              inband.size(), scalar_out, *inband_out,
              static_cast<unsigned long long>(ool_out), hex);
       }
+      *inband_out = 0;
+      *ool_written = 0;
       return true;
     }
   }
@@ -753,7 +1931,6 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
   (void)oscal;
   (void)obytes;
   (void)ool_addr;
-  (void)ool_written;
   uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
   if (log_on(Log::kMissing) || cnt < 128) {
     char hex[385] = {};
@@ -767,6 +1944,8 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
          scalars.size(), static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1),
          inband.size(), scalar_out, *inband_out, static_cast<unsigned long long>(ool_out), hex);
   }
+  *inband_out = 0;
+  *ool_written = 0;
   return true;
 }
 

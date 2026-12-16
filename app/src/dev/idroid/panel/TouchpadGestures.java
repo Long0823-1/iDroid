@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+/**
+ * Stateful translator for Android external touchpad multi-finger gestures
+ * (TouchpadInputMapper / GestureConverter fake-finger streams with SOURCE_MOUSE).
+ *
+ * Verified against Android 14-17 MotionEvent constants and iPadOS 27.2.1 (24B156)
+ * BackBoardHIDTouchEventProcessor / UIKitCore disassembly:
+ * - CLASSIFICATION_TWO_FINGER_SWIPE (3): emits phased IOHIDEventTypeScroll (type 6)
+ *   deltas (1.0 unit = 10 iOS pt in UIScrollEvent). Defers PHASE_BEGAN until the first
+ *   non-zero move so Android 17's 0 ms post-fling ACTION_DOWN + ACTION_CANCEL marker
+ *   emits zero HID events and never interrupts iPadOS momentum coasting. Also preserves
+ *   any unclassified 1-frame touchpad ACTION_DOWN origin before TouchpadInputMapper
+ *   promotes the stream to TWO_FINGER_SWIPE.
+ * - CLASSIFICATION_PINCH (5): reports both incremental ScaleZ deltas (for macOS
+ *   IOHIDEventTypeScale) and cumulative span ratios (for iOS/iPadOS 2-finger direct
+ *   digitizer pinch synthesis around the live cursor, bypassing UIKitCore's Mapbox-only
+ *   UITransformEvent gate so GoodNotes, Safari, Photos, and all UIPinchGestureRecognizer
+ *   views zoom smoothly).
+ */
+final class TouchpadGestures {
+    // Mirror android.view.MotionEvent action & classification constants (pure JVM testable).
+    static final int ACTION_DOWN = 0;
+    static final int ACTION_UP = 1;
+    static final int ACTION_MOVE = 2;
+    static final int ACTION_CANCEL = 3;
+    static final int ACTION_POINTER_DOWN = 5;
+    static final int ACTION_POINTER_UP = 6;
+
+    static final int CLASSIFICATION_NONE = 0;
+    static final int CLASSIFICATION_AMBIGUOUS_GESTURE = 1;
+    static final int CLASSIFICATION_DEEP_PRESS = 2;
+    static final int CLASSIFICATION_TWO_FINGER_SWIPE = 3;
+    static final int CLASSIFICATION_MULTI_FINGER_SWIPE = 4;
+    static final int CLASSIFICATION_PINCH = 5;
+
+    static final int PHASE_NONE = 0;
+    static final int PHASE_BEGAN = 1;
+    static final int PHASE_CHANGED = 2;
+    static final int PHASE_ENDED = 4;
+    static final int PHASE_CANCELLED = 8;
+
+    private static final float SCROLL_DP_PER_UNIT = 12f;
+    private static final float MIN_PINCH_SPAN_PX = 1e-3f;
+    private static final float MIN_PINCH_START_MOVE_PX = 1.0f;
+    private static final float MIN_SCALE_DELTA = -0.75f;
+    private static final float MAX_SCALE_DELTA = 2.0f;
+    private static final float MIN_CUMULATIVE_SCALE = 0.10f;
+    private static final float MAX_CUMULATIVE_SCALE = 10.0f;
+
+    // Normalized screen-space half-span at scale=1.0 for iOS/iPadOS 2-finger pinch synthesis.
+    // Kept compact (0.022 zoom-in / 0.042 zoom-out) so both synthetic contacts land inside
+    // Stage Manager windows (such as GoodNotes) around the hovered pointer position while
+    // staying strictly inside the 2 mm edge-swipe rim [0.025, 0.975].
+    static final float PINCH_BASE_RADIUS_IN = 0.022f;
+    static final float PINCH_BASE_RADIUS_OUT = 0.042f;
+    private static final float PINCH_SAFE_EDGE = 0.025f;
+    private static final float INV_SQRT2 = 0.70710678f;
+
+    interface Sink {
+        void onScroll(long nanos, int phase, float dy, float dx);
+        void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale);
+    }
+
+    private boolean swipeTracking;
+    private boolean swipeBegan;
+    private float swipeLastX, swipeLastY;
+
+    private boolean pinchTracking;
+    private boolean pinchBegan;
+    private float pinchInitialSpan;
+    private float pinchLastSpan;
+    private float pinchCumulativeScale = 1.0f;
+
+    private boolean ambiguousDown;
+    private float ambiguousX, ambiguousY;
+
+    private boolean pendingOrigin;
+    private float pendingX, pendingY;
+
+    static boolean isMultiFingerGesture(int classification, int pointerCount) {
+        return classification == CLASSIFICATION_TWO_FINGER_SWIPE
+                || classification == CLASSIFICATION_PINCH
+                || classification == CLASSIFICATION_MULTI_FINGER_SWIPE
+                || classification == CLASSIFICATION_AMBIGUOUS_GESTURE
+                || pointerCount >= 2;
+    }
+
+    static boolean shouldSynthesizePrimaryButton(int action, int classification, int pointerCount, int buttons) {
+        return shouldSynthesizePrimaryButton(action, classification, pointerCount, buttons, false);
+    }
+
+    static boolean shouldSynthesizePrimaryButton(
+            int action, int classification, int pointerCount, int buttons, boolean isTouchpadDevice) {
+        // External physical touchpads report real clicks via BUTTON_PRIMARY; synthesizing a left
+        // button on unclassified buttonState==0 ACTION_DOWN/MOVE turns a 2-finger scroll's initial
+        // contact frame into a phantom click that aborts continuous scrolling.
+        if (isTouchpadDevice) return false;
+        if (buttons != 0 || pointerCount != 1) return false;
+        if (classification != CLASSIFICATION_NONE && classification != CLASSIFICATION_DEEP_PRESS) {
+            return false;
+        }
+        return action == ACTION_DOWN || action == ACTION_MOVE;
+    }
+
+    /**
+     * Computes isotropic normalized screen coordinates (u0, v0, u1, v1) in [0.025..0.975] for a
+     * synthetic 2-finger pinch centered at cursor (cx, cy) on a panel of size (panelW x panelH).
+     */
+    static void computePinchFingerPair(
+            float cx, float cy, float panelW, float panelH,
+            float cumulativeScale, boolean zoomOutStart, float[] out4) {
+        float aspect = (panelW > 0f && panelH > 0f) ? (panelW / panelH) : 1.3333334f;
+        float baseR = zoomOutStart ? PINCH_BASE_RADIUS_OUT : PINCH_BASE_RADIUS_IN;
+        float scale = clamp(cumulativeScale, MIN_CUMULATIVE_SCALE, MAX_CUMULATIVE_SCALE);
+        float r = clamp(baseR * scale, 0.004f, 0.42f);
+
+        float xScale = aspect >= 1f ? (1f / aspect) : 1f;
+        float yScale = aspect < 1f ? aspect : 1f;
+        float baseDx = baseR * INV_SQRT2 * xScale;
+        float baseDy = baseR * INV_SQRT2 * yScale;
+        float safeCx = clamp(cx, PINCH_SAFE_EDGE + baseDx, 1f - PINCH_SAFE_EDGE - baseDx);
+        float safeCy = clamp(cy, PINCH_SAFE_EDGE + baseDy, 1f - PINCH_SAFE_EDGE - baseDy);
+
+        float dx = r * INV_SQRT2 * xScale;
+        float dy = r * INV_SQRT2 * yScale;
+        out4[0] = clamp(safeCx - dx, PINCH_SAFE_EDGE, 1f - PINCH_SAFE_EDGE);
+        out4[1] = clamp(safeCy - dy, PINCH_SAFE_EDGE, 1f - PINCH_SAFE_EDGE);
+        out4[2] = clamp(safeCx + dx, PINCH_SAFE_EDGE, 1f - PINCH_SAFE_EDGE);
+        out4[3] = clamp(safeCy + dy, PINCH_SAFE_EDGE, 1f - PINCH_SAFE_EDGE);
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    boolean isSwipeActive() {
+        return swipeTracking;
+    }
+
+    boolean isPinchActive() {
+        return pinchTracking;
+    }
+
+    void reset() {
+        swipeTracking = false;
+        swipeBegan = false;
+        pinchTracking = false;
+        pinchBegan = false;
+        pinchInitialSpan = 0f;
+        pinchLastSpan = 0f;
+        pinchCumulativeScale = 1.0f;
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+
+    void onPendingSwipeOrigin(float x, float y) {
+        pendingOrigin = true;
+        pendingX = x;
+        pendingY = y;
+    }
+
+    void clearPendingSwipeOrigin() {
+        pendingOrigin = false;
+    }
+
+    void cancelActive(long nanos, Sink sink) {
+        if (swipeBegan && sink != null) {
+            sink.onScroll(nanos, PHASE_CANCELLED, 0f, 0f);
+        }
+        if (pinchBegan && sink != null) {
+            sink.onPinch(nanos, PHASE_CANCELLED, 0f, pinchCumulativeScale);
+        }
+        reset();
+    }
+
+    void onAmbiguous(int action, float x, float y, long nanos, Sink sink) {
+        if (action == ACTION_DOWN) {
+            cancelActive(nanos, sink);
+            ambiguousDown = true;
+            ambiguousX = x;
+            ambiguousY = y;
+        } else if (action == ACTION_MOVE && ambiguousDown) {
+            ambiguousX = x;
+            ambiguousY = y;
+        } else if (action == ACTION_UP || action == ACTION_CANCEL) {
+            ambiguousDown = false;
+            pendingOrigin = false;
+        }
+    }
+
+    void onSwipeDown(long nanos, float x, float y, Sink sink) {
+        if (pinchTracking) {
+            if (pinchBegan && sink != null) sink.onPinch(nanos, PHASE_CANCELLED, 0f, pinchCumulativeScale);
+            pinchTracking = false;
+            pinchBegan = false;
+            pinchInitialSpan = 0f;
+            pinchLastSpan = 0f;
+            pinchCumulativeScale = 1.0f;
+        }
+        if (swipeBegan && sink != null) {
+            sink.onScroll(nanos, PHASE_ENDED, 0f, 0f);
+        }
+        swipeTracking = true;
+        swipeBegan = false;
+        swipeLastX = x;
+        swipeLastY = y;
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+
+    void onSwipeMove(long nanos, float x, float y, float density, boolean naturalScroll, Sink sink) {
+        if (pinchTracking) {
+            if (pinchBegan && sink != null) sink.onPinch(nanos, PHASE_CANCELLED, 0f, pinchCumulativeScale);
+            pinchTracking = false;
+            pinchBegan = false;
+            pinchInitialSpan = 0f;
+            pinchLastSpan = 0f;
+            pinchCumulativeScale = 1.0f;
+        }
+        if (!swipeTracking) {
+            swipeTracking = true;
+            swipeBegan = false;
+            if (ambiguousDown) {
+                swipeLastX = ambiguousX;
+                swipeLastY = ambiguousY;
+            } else if (pendingOrigin) {
+                swipeLastX = pendingX;
+                swipeLastY = pendingY;
+            } else {
+                swipeLastX = x;
+                swipeLastY = y;
+            }
+            ambiguousDown = false;
+            pendingOrigin = false;
+        }
+        float sdx = x - swipeLastX;
+        float sdy = y - swipeLastY;
+        swipeLastX = x;
+        swipeLastY = y;
+        if (sdx == 0f && sdy == 0f) return;
+        float step = Math.max(1f, density) * SCROLL_DP_PER_UNIT;
+        float sign = naturalScroll ? 1f : -1f;
+        float dy = (sdy / step) * sign;
+        float dx = (sdx / step) * sign;
+        int phase = swipeBegan ? PHASE_CHANGED : PHASE_BEGAN;
+        swipeBegan = true;
+        if (sink != null) sink.onScroll(nanos, phase, dy, dx);
+    }
+
+    void onSwipeEnd(long nanos, boolean canceled, Sink sink) {
+        if (swipeBegan && sink != null) {
+            sink.onScroll(nanos, canceled ? PHASE_CANCELLED : PHASE_ENDED, 0f, 0f);
+        }
+        swipeTracking = false;
+        swipeBegan = false;
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+
+    void onPinchDown(long nanos, Sink sink) {
+        if (swipeTracking) {
+            if (swipeBegan && sink != null) sink.onScroll(nanos, PHASE_CANCELLED, 0f, 0f);
+            swipeTracking = false;
+            swipeBegan = false;
+        }
+        if (pinchBegan && sink != null) {
+            sink.onPinch(nanos, PHASE_ENDED, 0f, pinchCumulativeScale);
+        }
+        pinchTracking = true;
+        pinchBegan = false;
+        pinchInitialSpan = 0f;
+        pinchLastSpan = 0f;
+        pinchCumulativeScale = 1.0f;
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+
+    void onPinchPointerDown(long nanos, float x0, float y0, float x1, float y1, Sink sink) {
+        if (swipeTracking) {
+            if (swipeBegan && sink != null) sink.onScroll(nanos, PHASE_CANCELLED, 0f, 0f);
+            swipeTracking = false;
+            swipeBegan = false;
+        }
+        pinchTracking = true;
+        ambiguousDown = false;
+        pendingOrigin = false;
+        float span = (float) Math.hypot(x1 - x0, y1 - y0);
+        if (span <= MIN_PINCH_SPAN_PX) return;
+        pinchInitialSpan = span;
+        pinchLastSpan = span;
+        pinchCumulativeScale = 1.0f;
+    }
+
+    void onPinchMove(long nanos, float x0, float y0, float x1, float y1, Sink sink) {
+        pinchTracking = true;
+        ambiguousDown = false;
+        pendingOrigin = false;
+        float span = (float) Math.hypot(x1 - x0, y1 - y0);
+        if (span <= MIN_PINCH_SPAN_PX) return;
+        if (pinchInitialSpan <= MIN_PINCH_SPAN_PX) {
+            pinchInitialSpan = span;
+            pinchLastSpan = span;
+            pinchCumulativeScale = 1.0f;
+            return;
+        }
+        if (!pinchBegan) {
+            if (Math.abs(span - pinchInitialSpan) < MIN_PINCH_START_MOVE_PX) return;
+            float cumulative = clamp(span / pinchInitialSpan, MIN_CUMULATIVE_SCALE, MAX_CUMULATIVE_SCALE);
+            float delta = clamp((span - pinchInitialSpan) / pinchInitialSpan, MIN_SCALE_DELTA, MAX_SCALE_DELTA);
+            pinchBegan = true;
+            pinchLastSpan = span;
+            pinchCumulativeScale = cumulative;
+            if (sink != null) {
+                sink.onPinch(nanos, PHASE_BEGAN, 0f, cumulative);
+                sink.onPinch(nanos, PHASE_CHANGED, delta, cumulative);
+            }
+            return;
+        }
+        if (pinchLastSpan <= MIN_PINCH_SPAN_PX) {
+            pinchLastSpan = span;
+            return;
+        }
+        float delta = (span - pinchLastSpan) / pinchLastSpan;
+        pinchLastSpan = span;
+        if (Float.isNaN(delta) || Float.isInfinite(delta) || delta == 0f) return;
+        delta = clamp(delta, MIN_SCALE_DELTA, MAX_SCALE_DELTA);
+        pinchCumulativeScale = clamp(span / pinchInitialSpan, MIN_CUMULATIVE_SCALE, MAX_CUMULATIVE_SCALE);
+        if (sink != null) sink.onPinch(nanos, PHASE_CHANGED, delta, pinchCumulativeScale);
+    }
+
+    void onPinchPointerUp(long nanos, Sink sink) {
+        if (pinchBegan && sink != null) {
+            sink.onPinch(nanos, PHASE_ENDED, 0f, pinchCumulativeScale);
+        }
+        pinchBegan = false;
+        pinchInitialSpan = 0f;
+        pinchLastSpan = 0f;
+        pinchCumulativeScale = 1.0f;
+    }
+
+    void onPinchEnd(long nanos, boolean canceled, Sink sink) {
+        if (pinchBegan && sink != null) {
+            sink.onPinch(nanos, canceled ? PHASE_CANCELLED : PHASE_ENDED, 0f, pinchCumulativeScale);
+        }
+        pinchTracking = false;
+        pinchBegan = false;
+        pinchInitialSpan = 0f;
+        pinchLastSpan = 0f;
+        pinchCumulativeScale = 1.0f;
+        ambiguousDown = false;
+        pendingOrigin = false;
+    }
+}

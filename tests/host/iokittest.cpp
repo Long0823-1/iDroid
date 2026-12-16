@@ -29,6 +29,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -37,6 +38,7 @@
 // so is path resolution (kernel/path.cpp), which finds the registry.
 namespace idroid {
 
+char g_exe_path[1024] = "/data/local/tmp/idroid/iokittest";
 static int g_thread_spawns = 0;
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
   ++g_thread_spawns;
@@ -45,9 +47,9 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[3][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  if (size != sizeof queues[0] || used == 2) return 1;
+  if (size != sizeof queues[0] || used == 3) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -117,6 +119,7 @@ static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
+void brightness(uint32_t) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 void changed(bool) { ++g_changed_calls; }
@@ -189,10 +192,27 @@ bool hold(uint32_t id, Props* out, void** base) {
 }
 void unhold(uint32_t) {}
 void cpu_reads(uint32_t) {}
+void cpu_writes(uint32_t) {}
 int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
+
+namespace scaler {
+int32_t method(uint32_t, const std::string&) { return 0; }
+bool knows(const iosurface::Props&) { return false; }
+void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
+}  // namespace scaler
+
+struct RecordedNotify {
+  bool match;
+  uint64_t key;
+  uint32_t msg_id;
+  std::vector<uint8_t> body;
+};
+static std::vector<RecordedNotify> g_recorded_notifies;
+static uint64_t g_next_notifier_key = 0x50000;
+static std::vector<std::pair<uint64_t, uint64_t>> g_match_iter_by_key;
 
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
@@ -205,6 +225,26 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
 uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
+uint64_t io_interest_create(uint32_t wake_port, uint64_t) {
+  return wake_port ? ++g_next_notifier_key : 0;
+}
+void io_interest_cancel(uint64_t) {}
+bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  const auto* b = static_cast<const uint8_t*>(body);
+  g_recorded_notifies.push_back({false, key, msg_id, std::vector<uint8_t>(b, b + size)});
+  return true;
+}
+uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data) {
+  if (!wake_port) return 0;
+  const uint64_t k = ++g_next_notifier_key;
+  g_match_iter_by_key.emplace_back(k, iter_data);
+  return k;
+}
+bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  const auto* b = static_cast<const uint8_t*>(body);
+  g_recorded_notifies.push_back({true, key, msg_id, std::vector<uint8_t>(b, b + size)});
+  return true;
+}
 }  // namespace ipc
 
 }  // namespace idroid
@@ -287,7 +327,8 @@ static void putCStr(std::string& o, const char* x) {
 }
 
 static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std::string* payload = nullptr,
-                   mig::Kobj kind = mig::Kobj::kIoObject) {
+                   mig::Kobj kind = mig::Kobj::kIoObject, std::vector<uint32_t>* ports = nullptr,
+                   std::string* ool = nullptr) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
@@ -296,7 +337,32 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
+  if (ports) *ports = out.ports;
+  if (ool) {
+    if (out.has_ool && out.ool && out.ool_len)
+      ool->assign(reinterpret_cast<const char*>(out.ool), out.ool_len);
+    else
+      ool->clear();
+  }
   return out.ret;
+}
+
+static std::string cstrFrom(const std::string& payload) {
+  if (payload.size() < 8) return {};
+  uint32_t n = 0;
+  memcpy(&n, payload.data() + 4, 4);
+  if (8 + n > payload.size()) return {};
+  std::string s = payload.substr(8, n);
+  while (!s.empty() && s.back() == 0) s.pop_back();
+  return s;
+}
+
+static std::string inbandFrom(const std::string& payload) {
+  if (payload.size() < 4) return {};
+  uint32_t n = 0;
+  memcpy(&n, payload.data(), 4);
+  if (4 + n > payload.size()) return {};
+  return payload.substr(4, n);
 }
 
 static uint32_t u32At(const std::string& s, size_t at) {
@@ -318,6 +384,7 @@ static void expect(const char* what, int32_t got, int32_t want) {
 
 static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
+static constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 
 static Val hid_node(const char* name, int id, int page, int usage) {
   return Val::dictOf({
@@ -355,6 +422,8 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
   memcpy(&addr, mapped.payload.data(), sizeof addr);
   return reinterpret_cast<uint32_t*>(addr);
 }
+
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {});
 
 static void test_touch_startup() {
   using Input = hostlink::Input;
@@ -423,10 +492,193 @@ static void test_touch_startup() {
            commpage::time_reads, trace ? 4 : 3);
   }
   g_log_mask = saved;
+
+  // ---- Phased trackpad scroll (type 6) and pinch scale (type 7) on pointer queue ----
+  struct TestHidHeader {
+    uint64_t timestamp, sender;
+    uint32_t options, attribute_length, event_count;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidHeader) == 28);
+  struct TestHidAxisData {
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    int32_t x, y, z;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidAxisData) == 28);
+  struct TestHidDigitizerData {
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    double x, y, z;
+    uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
+    double tip_pressure, barrel_pressure, twist;
+    uint32_t orientation_type, pad;
+    double quality, density, irregularity, major_radius, minor_radius, accuracy;
+    uint32_t generation, will_update_mask, did_update_mask, pad2;
+  };
+  static_assert(sizeof(TestHidDigitizerData) == 160);
+  struct TestHidDigitizerElement {
+    TestHidHeader h;
+    TestHidDigitizerData e;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidDigitizerElement) == 188);
+
+  const uint8_t* ptr_bytes = reinterpret_cast<const uint8_t*>(pointer + 3);
+  auto read_axis = [&](uint32_t off, TestHidHeader* hdr, TestHidAxisData* ax) -> uint32_t {
+    uint32_t sz = 0;
+    memcpy(&sz, ptr_bytes + off, 4);
+    if (sz != sizeof(TestHidHeader) + sizeof(TestHidAxisData)) return 0;
+    memcpy(hdr, ptr_bytes + off + 4, sizeof(*hdr));
+    memcpy(ax, ptr_bytes + off + 4 + sizeof(*hdr), sizeof(*ax));
+    return off + 4 + sz;
+  };
+
+  uint32_t p_off = pointer[2];
+  // Orphan Changed before Began is ignored.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 0.5f, .y = 1.0f});
+  expect("orphan phased scroll changed ignored", pointer[2], p_off);
+
+  // Phased scroll Began -> foreign source ignored -> Changed -> Ended -> post-Ended Changed ignored.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 1, .b = 0, .x = -0.25f, .y = 1.5f});
+  TestHidHeader sh{};
+  TestHidAxisData sa{};
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll began queued", p_off != 0 && p_off == pointer[2], 1);
+  expect("phased scroll type 6", static_cast<int32_t>(sa.type), 6);
+  expect("phased scroll began phase", static_cast<int32_t>(sa.options >> 24), 1);
+  expect("phased scroll fixed x", sa.x, -16384);
+  expect("phased scroll fixed y", sa.y, 98304);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 99, .a = 2, .b = 0, .x = 1.0f, .y = 1.0f});
+  expect("foreign source phased scroll ignored", pointer[2], p_off);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 0.5f, .y = -0.5f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll changed phase", static_cast<int32_t>(sa.options >> 24), 2);
+  expect("phased scroll changed x", sa.x, 32768);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 4, .b = 0, .x = 0.f, .y = 0.f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll ended phase", static_cast<int32_t>(sa.options >> 24), 4);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 1.f, .y = 1.f});
+  expect("phased scroll post-end changed ignored", pointer[2], p_off);
+
+  // Phased pinch scale (type 7, field 0x70002 ScaleZ at +0x18) + disconnect cancel cleanup.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 12, .a = 1, .b = 1, .y = 0.f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scale began type 7", static_cast<int32_t>(sa.type), 7);
+  expect("phased scale began phase", static_cast<int32_t>(sa.options >> 24), 1);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 12, .a = 2, .b = 1, .y = 0.125f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scale changed phase", static_cast<int32_t>(sa.options >> 24), 2);
+  expect("phased scale ScaleZ fixed delta", sa.z, 8192);
+
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 12});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("disconnect cancels active scale with phase 8",
+         sa.type == 7 && (sa.options >> 24) == 8 && p_off == pointer[2], 1);
+
+  // ---- Multi-finger atomic MOVE_BATCH (4) + MOVE (1) and aggregate hand mask ----
+  const uint8_t* tch_bytes = reinterpret_cast<const uint8_t*>(touch + 3);
+  auto read_touch = [&](uint32_t off, std::vector<TestHidDigitizerElement>* elems) -> uint32_t {
+    uint32_t sz = 0;
+    memcpy(&sz, tch_bytes + off, 4);
+    if (sz == 0 || sz % sizeof(TestHidDigitizerElement) != 0) return 0;
+    const size_t n = sz / sizeof(TestHidDigitizerElement);
+    elems->resize(n);
+    memcpy(elems->data(), tch_bytes + off + 4, sz);
+    return off + 4 + sz;
+  };
+  auto near = [](double a, double b) { return a - b < 1e-5 && b - a < 1e-5; };
+
+  uint32_t t_off = touch[2];
+  std::vector<TestHidDigitizerElement> te;
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 0, .x = 0.2f, .y = 0.3f});
+  t_off = read_touch(t_off, &te);
+  expect("finger 0 down sets hand kRange|kTouch",
+         te.size() == 2 && te[0].e.event_mask == 3u && te[1].e.event_mask == 3u, 1);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 0, .x = 0.6f, .y = 0.7f});
+  t_off = read_touch(t_off, &te);
+  expect("finger 1 down avoids spurious hand kRange|kTouch and computes centroid",
+         te.size() == 3 && te[0].e.event_mask == 4u && te[1].e.event_mask == 0u &&
+             te[2].e.event_mask == 3u && near(te[0].e.x, 0.4) && near(te[0].e.y, 0.5),
+         1);
+
+  // Stage finger 0 via MOVE_BATCH (phase 4), then flush both atomically on finger 1 MOVE (phase 1).
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 4, .x = 0.3f, .y = 0.4f});
+  expect("MOVE_BATCH stages without enqueuing partial single-finger report", touch[2], t_off);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 1, .x = 0.7f, .y = 0.8f});
+  t_off = read_touch(t_off, &te);
+  expect("final MOVE flushes both moved fingers in one atomic PathCollection",
+         t_off == touch[2] && te.size() == 3 && te[0].e.event_mask == 4u &&
+             te[1].e.event_mask == 4u && te[2].e.event_mask == 4u &&
+             near(te[1].e.x, 0.3) && near(te[2].e.x, 0.7) &&
+             near(te[0].e.x, 0.5) && near(te[0].e.y, 0.6),
+         1);
+
+  // Cancelling one finger while another remains down must NOT set kCancel (0x80) on parent hand.
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 3, .x = 0.7f, .y = 0.8f});
+  t_off = read_touch(t_off, &te);
+  expect("single-finger cancel omits parent hand kCancel while finger 0 stays down",
+         te.size() == 3 && (te[0].e.event_mask & 0x80u) == 0 && (te[2].e.event_mask & 0x80u) != 0, 1);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 3, .x = 0.3f, .y = 0.4f});
+  t_off = read_touch(t_off, &te);
+  expect("last-finger cancel sets parent hand kCancel and clears range",
+         te.size() == 2 && te[0].e.event_mask == (1u | 2u | 0x80u) && t_off == touch[2], 1);
+
+  // ---- Stylus hover range-out & suppression during direct finger touch (GoodNotes 2-finger fix) ----
+  std::string matchStylus;
+  putCStr(matchStylus, "<dict><key>PrimaryUsagePage</key><integer>13</integer><key>PrimaryUsage</key><integer>32</integer></dict>");
+  const uint64_t siter = ask_port(2804, mig::Kobj::kIoObject, 0, matchStylus);
+  const uint64_t snode = ask_port(2802, mig::Kobj::kIoIterator, siter);
+  uint64_t stylus_conn = 0;
+  const auto* stylus = snode != ~0ull ? open_hid_queue(snode, stylus_conn) : nullptr;
+  expect("open and arm stylus queue",
+         stylus != nullptr && hid_request(2818, mig::Kobj::kIoConnect, stylus_conn).ret == 0, 1);
+  if (stylus) {
+    const uint8_t* sty_bytes = reinterpret_cast<const uint8_t*>(stylus + 3);
+    auto read_stylus = [&](uint32_t off, std::vector<TestHidDigitizerElement>* elems) -> uint32_t {
+      uint32_t sz = 0;
+      memcpy(&sz, sty_bytes + off, 4);
+      if (sz != 2 * sizeof(TestHidDigitizerElement)) return 0;
+      elems->resize(2);
+      memcpy(elems->data(), sty_bytes + off + 4, sz);
+      return off + 4 + sz;
+    };
+    uint32_t s_off = stylus[2];
+    std::vector<TestHidDigitizerElement> se;
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 0, .b = 1, .x = 0.5f, .y = 0.5f});
+    s_off = read_stylus(s_off, &se);
+    expect("stylus hover enter sets kOptRange without kOptTouch",
+           s_off == stylus[2] && (se[0].h.options & (1u << 16)) != 0 && (se[0].h.options & (1u << 17)) == 0, 1);
+
+    // Finger touch down must automatically exit hover-only stylus range.
+    hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 0, .x = 0.4f, .y = 0.4f});
+    s_off = read_stylus(s_off, &se);
+    expect("finger touch down exits stylus hover range",
+           s_off != 0 && s_off == stylus[2] && (se[0].h.options & (1u << 16)) == 0 &&
+               (se[1].e.event_mask & 1u) != 0,
+           1);
+
+    // Subsequent stylus hover moves while finger is down are suppressed.
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 1, .b = 1, .x = 0.52f, .y = 0.52f});
+    expect("stylus hover suppressed while finger is down", stylus[2], s_off);
+
+    // Once finger lifts, stylus hover resumes normally.
+    hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 2, .x = 0.4f, .y = 0.4f});
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 0, .b = 1, .x = 0.55f, .y = 0.55f});
+    s_off = read_stylus(s_off, &se);
+    expect("stylus hover resumes after finger lifts",
+           s_off == stylus[2] && (se[0].h.options & (1u << 16)) != 0, 1);
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 2, .b = 0, .x = 0.55f, .y = 0.55f});
+  }
 }
 
 // A request that answers with one port: what it names.
-static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {}) {
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
@@ -475,7 +727,8 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A property fixture, the two desktop HID services and the Camera2 bridge, in registry iterator order.
+  // A property fixture, desktop HID services, framebuffer, Camera2 bridge, battery,
+  // AppleARMPE, and DeviceTree root, in registry iterator order.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -511,6 +764,32 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val platform = Val::dictOf({
+      {"name", Val("D27AP")},
+      {"class", Val("AppleARMPE")},
+      {"chain", Val::arrOf({Val("AppleARMPE"), Val("IOPlatformExpert"), Val("IOService"),
+                            Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(8)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({
+          {"IOPlatformSerialNumber", Val("F2LXJ0NN0D27")},
+          {"IOPlatformUUID", Val("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+          {"model", Val::data(std::string("iPhone14,7\0", 11))},
+          {"compatible", Val::data(std::string("D27AP\0iPhone14,7\0AppleARM\0", 26))},
+      })},
+      {"children", Val::arrOf({})},
+  });
+  Val dtRoot = Val::dictOf({
+      {"name", Val("device-tree")},
+      {"class", Val("IOService")},
+      {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(9)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"name", Val::data(std::string("device-tree\0", 12))},
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -518,7 +797,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, hid_node("stylus", 10, 0xD, 0x20)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -711,6 +990,235 @@ int main() {
   expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
   g_test_mac = false;
+
+  // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
+  auto checkStr = [&](const char* what, const std::string& got, const std::string& want) {
+    if (got != want) {
+      printf("FAIL %s: got '%s', want '%s'\n", what, got.c_str(), want.c_str());
+      ++failures;
+    } else {
+      printf("ok   %s\n", what);
+    }
+  };
+  auto propBytes = [&](uint32_t node, const char* key) {
+    std::string req, pl;
+    putCStr(req, key);
+    put32(req, 128);
+    if (ask(2812, node, req, &pl) != 0) return std::string();
+    return inbandFrom(pl);
+  };
+  auto propXml = [&](uint32_t node, const char* key) {
+    std::string req, ool;
+    putCStr(req, key);
+    if (ask(2805, node, req, nullptr, mig::Kobj::kIoObject, nullptr, &ool) != 0) return std::string();
+    while (!ool.empty() && ool.back() == 0) ool.pop_back();
+    return ool;
+  };
+
+  std::vector<uint32_t> ports;
+  std::string matchPed;
+  putCStr(matchPed, "<dict><key>IOProviderClass</key><string>IOPlatformExpertDevice</string></dict>");
+  expect("match IOPlatformExpertDevice", ask(2873, 0, matchPed, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  uint32_t pedNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
+  expect("IOPlatformExpertDevice found", pedNode != 0 ? 1 : 0, 1);
+
+  expect("IOPlatformExpertDevice class", ask(2800, pedNode, "", &payload), 0);
+  checkStr("IOPlatformExpertDevice class name", cstrFrom(payload), "IOPlatformExpertDevice");
+  std::string supReq;
+  putCStr(supReq, "IOPlatformExpertDevice");
+  expect("IOPlatformExpertDevice superclass", ask(2860, 0, supReq, &payload, mig::Kobj::kIoMain), 0);
+  checkStr("IOPlatformExpertDevice superclass name", cstrFrom(payload), "IOService");
+
+  // IODeviceTree:/ and IOService:/IOPlatformExpertDevice both resolve to IOPlatformExpertDevice.
+  std::string dtPathReq, svcPedPathReq, svcArmPathReq;
+  putCStr(dtPathReq, "IODeviceTree:/");
+  expect("from_path IODeviceTree:/", ask(2809, 0, dtPathReq, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  expect("IODeviceTree:/ == IOPlatformExpertDevice", (!ports.empty() && ports[0] == 0x4000 + pedNode) ? 1 : 0, 1);
+
+  putCStr(svcPedPathReq, "IOService:/IOPlatformExpertDevice");
+  expect("from_path IOService:/IOPlatformExpertDevice",
+         ask(2809, 0, svcPedPathReq, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  expect("IOService:/IOPlatformExpertDevice == IOPlatformExpertDevice",
+         (!ports.empty() && ports[0] == 0x4000 + pedNode) ? 1 : 0, 1);
+
+  putCStr(svcArmPathReq, "IOService:/D27AP");
+  expect("from_path IOService:/D27AP", ask(2809, 0, svcArmPathReq, nullptr, mig::Kobj::kIoMain, &ports), 0);
+  uint32_t armNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
+  expect("IOService:/D27AP found", armNode != 0 ? 1 : 0, 1);
+
+  checkStr("default IOPlatformSerialNumber XML", propXml(pedNode, "IOPlatformSerialNumber"),
+           "<string>F2LXJ0NN0D27</string>");
+  checkStr("default serial-number bytes", propBytes(pedNode, "serial-number"),
+           std::string("F2LXJ0NN0D27\0", 13));
+  checkStr("IOPlatformUUID copied to IOPlatformExpertDevice", propXml(pedNode, "IOPlatformUUID"),
+           "<string>6B0E3C9A-1D27-4F2A-9C11-D27A00000001</string>");
+
+  // Recursive downward property search from Root (kIORegistryIterateRecursively = 1).
+  auto askRec = [&](uint32_t node, const char* plane, const char* key, std::string* ool) {
+    std::string req;
+    putCStr(req, plane);
+    putCStr(req, key);
+    put32(req, 1);
+    int32_t ret = ask(2855, node, req, nullptr, mig::Kobj::kIoObject, nullptr, ool);
+    if (ool)
+      while (!ool->empty() && ool->back() == 0) ool->pop_back();
+    return ret;
+  };
+  std::string recOol;
+  expect("recursive downward IOPlatformSerialNumber",
+         askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
+  checkStr("recursive IOPlatformSerialNumber value", recOol, "<string>F2LXJ0NN0D27</string>");
+  expect("recursive downward IODeviceTree serial-number",
+         askRec(0, "IODeviceTree", "serial-number", &recOol), 0);
+  expect("recursive downward IODeviceTree skips IOService-only child",
+         askRec(0, "IODeviceTree", "Text", &recOol), kIOReturnNotFound);
+  // Empty or unknown planes must not descend into children, while still checking the start entry.
+  expect("recursive empty plane does not descend",
+         askRec(0, "", "IOPlatformSerialNumber", &recOol), kIOReturnNotFound);
+  expect("recursive unknown plane does not descend",
+         askRec(0, "UnknownPlane", "IOPlatformSerialNumber", &recOol), kIOReturnNotFound);
+  expect("recursive empty plane still checks start entry",
+         askRec(pedNode, "", "IOPlatformSerialNumber", &recOol), 0);
+  checkStr("recursive empty plane start entry value", recOol, "<string>F2LXJ0NN0D27</string>");
+  expect("recursive unknown plane still checks start entry",
+         askRec(pedNode, "UnknownPlane", "IOPlatformSerialNumber", &recOol), 0);
+  checkStr("recursive unknown plane start entry value", recOol, "<string>F2LXJ0NN0D27</string>");
+
+  // Custom serial override (--serial) updates both IOPlatformExpertDevice and AppleARMPE.
+  iokit::set_serial("C02CUSTOM987");
+  checkStr("override IOPlatformSerialNumber on IOPlatformExpertDevice",
+           propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02CUSTOM987</string>");
+  checkStr("override serial-number on IOPlatformExpertDevice",
+           propBytes(pedNode, "serial-number"), std::string("C02CUSTOM987\0", 13));
+  checkStr("override IOPlatformSerialNumber on AppleARMPE",
+           propXml(armNode, "IOPlatformSerialNumber"), "<string>C02CUSTOM987</string>");
+
+  // Clearing the override restores the registry's default serial number.
+  iokit::set_serial("");
+  checkStr("restored default IOPlatformSerialNumber",
+           propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+  // Dynamic hardware keyboard hotplug (detached -> attach -> detach -> reattach with new entry ID).
+  {
+    std::string matchKbXml;
+    putCStr(matchKbXml,
+            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
+            "<key>PrimaryUsagePage</key><integer>1</integer>"
+            "<key>PrimaryUsage</key><integer>6</integer></dict>");
+    const uint64_t initIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
+    expect("keyboard hidden at boot when --hw-keyboard off",
+           ask_port(2802, mig::Kobj::kIoIterator, initIter) == ~0ull ? 1 : 0, 1);
+
+    std::string notifReq;
+    putCStr(notifReq, "IOServiceFirstMatch");
+    putCStr(notifReq,
+            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
+            "<key>PrimaryUsagePage</key><integer>1</integer>"
+            "<key>PrimaryUsage</key><integer>6</integer></dict>");
+    put32(notifReq, 2);  // refCnt = 2
+    put64(notifReq, 0xCAFEBABE11223344ull);
+    put64(notifReq, 0x5566778899AABBCCull);
+
+    mig::Request mrq{};
+    mrq.id = 2868;
+    mrq.nports = 1;
+    mrq.ports[0] = 0x222;
+    mrq.data = reinterpret_cast<const uint8_t*>(notifReq.data());
+    mrq.data_size = static_cast<uint32_t>(notifReq.size());
+    mig::ReplySpec mout;
+    expect("register keyboard IOServiceFirstMatch (2868)",
+           (iokit::serve(mig::Kobj::kIoMain, mrq, mout) && mout.ret == 0 && mout.reply_notifier != 0) ? 1 : 0,
+           1);
+    uint64_t matchIterId = ~0ull;
+    for (const auto& kv : g_match_iter_by_key)
+      if (kv.first == mout.reply_notifier) matchIterId = kv.second;
+    expect("initial matching iterator empty while detached",
+           (matchIterId != ~0ull && ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == ~0ull) ? 1 : 0, 1);
+
+    g_recorded_notifies.clear();
+    hostlink::Input kbOn{};
+    kbOn.kind = hostlink::Input::kHardwareKeyboard;
+    kbOn.a = 1;
+    hostlink::deliver_input(kbOn);
+
+    expect("attach fires 1 matching notification (msgh_id=53, 72-byte body)",
+           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match &&
+            g_recorded_notifies[0].key == mout.reply_notifier &&
+            g_recorded_notifies[0].msg_id == 53 &&
+            g_recorded_notifies[0].body.size() == 72) ? 1 : 0,
+           1);
+    uint32_t ntype = 0;
+    uint64_t nref0 = 0;
+    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 16) {
+      memcpy(&ntype, g_recorded_notifies[0].body.data() + 4, 4);
+      memcpy(&nref0, g_recorded_notifies[0].body.data() + 8, 8);
+    }
+    expect("matching notification type=101 (kIOServiceMatchedNotificationType)", static_cast<int32_t>(ntype), 101);
+    expect("matching notification preserves asyncRef[0]", nref0 == 0xCAFEBABE11223344ull ? 1 : 0, 1);
+
+    const uint64_t kbNode = ask_port(2802, mig::Kobj::kIoIterator, matchIterId);
+    expect("matching iterator yields keyboard node after attach", kbNode != ~0ull ? 1 : 0, 1);
+    std::string idPl1;
+    expect("read keyboard IORegistryEntryID #1", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl1), 0);
+    uint64_t entryId1 = 0;
+    if (idPl1.size() >= 8) memcpy(&entryId1, idPl1.data(), 8);
+
+    std::string kbInterest;
+    putCStr(kbInterest, "IOGeneralInterest");
+    put32(kbInterest, 1);
+    put64(kbInterest, 0xDEADBEEF42424242ull);
+    mig::Request irq{};
+    irq.id = 2869;
+    irq.kobj_data = kbNode;
+    irq.nports = 1;
+    irq.ports[0] = 0x333;
+    irq.data = reinterpret_cast<const uint8_t*>(kbInterest.data());
+    irq.data_size = static_cast<uint32_t>(kbInterest.size());
+    mig::ReplySpec iout;
+    expect("register keyboard IOGeneralInterest (2869)",
+           (iokit::serve(mig::Kobj::kIoObject, irq, iout) && iout.ret == 0 && iout.reply_notifier != 0) ? 1 : 0,
+           1);
+
+    g_recorded_notifies.clear();
+    hostlink::Input kbOff{};
+    kbOff.kind = hostlink::Input::kHardwareKeyboard;
+    kbOff.a = 0;
+    hostlink::deliver_input(kbOff);
+
+    expect("detach fires kIOMessageServiceIsTerminated (msgh_id=53, 88-byte body)",
+           (g_recorded_notifies.size() == 1 && !g_recorded_notifies[0].match &&
+            g_recorded_notifies[0].key == iout.reply_notifier &&
+            g_recorded_notifies[0].msg_id == 53 &&
+            g_recorded_notifies[0].body.size() == 88) ? 1 : 0,
+           1);
+    uint32_t itype = 0, imsg = 0;
+    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 80) {
+      memcpy(&itype, g_recorded_notifies[0].body.data() + 4, 4);
+      memcpy(&imsg, g_recorded_notifies[0].body.data() + 72, 4);
+    }
+    expect("termination type=160 (kIOServiceMessageNotificationType)", static_cast<int32_t>(itype), 160);
+    expect("termination msg=0xe0000010 (kIOMessageServiceIsTerminated)",
+           imsg == 0xe0000010u ? 1 : 0, 1);
+
+    const uint64_t detIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
+    expect("keyboard invisible after detach",
+           ask_port(2802, mig::Kobj::kIoIterator, detIter) == ~0ull ? 1 : 0, 1);
+    auto openDet = hid_request(2862, mig::Kobj::kIoObject, kbNode, 0x65737563);
+    expect("IOServiceOpen rejected while detached", openDet.ret, static_cast<int32_t>(0xe00002d9));
+
+    g_recorded_notifies.clear();
+    iokit::set_hardware_keyboard(true);
+    expect("reattach fires matching notification again",
+           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match) ? 1 : 0, 1);
+    expect("reattach appends keyboard node to iterator",
+           ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == kbNode ? 1 : 0, 1);
+    std::string idPl2;
+    expect("read keyboard IORegistryEntryID #2", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl2), 0);
+    uint64_t entryId2 = 0;
+    if (idPl2.size() >= 8) memcpy(&entryId2, idPl2.data(), 8);
+    expect("reattach assigns fresh IORegistryEntryID", (entryId2 > entryId1) ? 1 : 0, 1);
+    iokit::set_hardware_keyboard(false);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

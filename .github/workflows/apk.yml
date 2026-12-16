@@ -30,9 +30,9 @@ on:
   push:
     branches: [main, main2]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
@@ -162,7 +162,7 @@ jobs:
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
-          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+          command -v ninja >/dev/null || { sudo rm -f /etc/apt/sources.list.d/microsoft* && sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - uses: actions/setup-go@v7
         with:
@@ -273,7 +273,7 @@ jobs:
       - name: Sileo and Procursus rootless bootstrap (dpkg/apt/CLI tools)
         if: steps.sileo.outputs.cache-hit != 'true'
         run: |
-          command -v zstd >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q zstd; }
+          command -v zstd >/dev/null || { sudo rm -f /etc/apt/sources.list.d/microsoft* && sudo apt-get update -q && sudo apt-get install -y -q zstd; }
           scripts/build-sileo.sh
 
       - name: GPU library
@@ -305,7 +305,7 @@ jobs:
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
           scripts/gpu-sources.sh libadrenotools mesa
-          sudo apt-get update -q
+          sudo rm -f /etc/apt/sources.list.d/microsoft* && sudo apt-get update -q
           sudo apt-get install -y -q bison flex glslang-tools
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml

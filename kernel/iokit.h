@@ -45,4 +45,12 @@ void init_panel_power();
 // tablets snap back to landscape without requiring a physical rotation.
 void note_springboard_exec();
 
+// Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
+// reported by IOKit. Empty or null keeps the registry's default.
+void set_serial(const char* serial);
+
+// Dynamically attach or detach the external USB keyboard HID service (0x01/0x06) at runtime,
+// firing live IOKit matching (attach) or kIOMessageServiceIsTerminated (detach) notifications.
+void set_hardware_keyboard(bool attached);
+
 }  // namespace idroid::iokit

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <new>
@@ -38,6 +39,7 @@
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
+#include "scaler.h"
 #include "sep.h"
 #include "shm.h"
 #include "signals.h"
@@ -92,6 +94,7 @@ constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
+constexpr int32_t kIOReturnNotAttached = static_cast<int32_t>(0xe00002d9);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 // AppleKeyStore wrapped key operations live in kernel/sep.cpp.
 
@@ -485,9 +488,14 @@ struct Node {
 
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
-int g_battery = -1;  // the power source (kernel/battery.h)
+int g_battery = -1;        // the power source (kernel/battery.h)
+int g_keyboard_node = -1;  // hot-pluggable external USB keyboard HID node (0x01/0x06) on iOS/iPadOS
+std::atomic<bool> g_local_hw_keyboard{false};
+std::atomic<uint64_t> g_local_hw_keyboard_id{0};
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
+char g_serial_override[64];
+std::string g_default_serial;
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -560,18 +568,9 @@ void add_virtual_services() {
     node.props.dict.emplace_back(key, std::move(val));
   };
 
-  // Ensure AppleARMPE conforms to IOPlatformExpertDevice so akd, apsd, Security, and
-  // MobileGestalt matching IOServiceMatching("IOPlatformExpertDevice") find it.
-  {
-    auto& ch = g_nodes[platform].chain;
-    bool has_ped = false;
-    for (const auto& c : ch) if (c == "IOPlatformExpertDevice") { has_ped = true; break; }
-    if (!has_ped) ch.insert(ch.begin() + (ch.empty() ? 0 : 1), "IOPlatformExpertDevice");
-  }
-
   // Overlay persistent per-device SMBIOS / DeviceTree identity across AppleARMPE and
-  // IODeviceTree so every installation has a unique, internally consistent serial, MLB,
-  // ECID, UUID, and MAC address matching sysctl, gethostuuid(), and en0.
+  // IODeviceTree when initialized (non-empty serial), while configure_platform() exposes
+  // g_dt_root as IOPlatformExpertDevice in both planes and applies any --serial override.
   const auto& sb = identity::smbios();
   const auto& id = identity::get();
   const char* plat_name = "t8110";
@@ -583,37 +582,41 @@ void add_virtual_services() {
   } else if (strncmp(id.machine, "Watch", 5) == 0) {
     plat_name = "t8301";
   }
-  set_prop(g_nodes[platform], "IOPlatformSerialNumber", str(sb.serial));
-  set_prop(g_nodes[platform], "IOPlatformUUID", str(sb.uuid_str));
-  set_prop(g_nodes[platform], "serial-number", data_cstr(sb.serial));
-  set_prop(g_nodes[platform], "mlb-serial-number", data_cstr(sb.mlb));
-  set_prop(g_nodes[platform], "model-number", data_cstr(sb.model_number));
-  set_prop(g_nodes[platform], "regulatory-model-number", data_cstr(sb.regulatory_model));
-  set_prop(g_nodes[platform], "region-info", data_cstr(sb.region_info));
   if (!g_nodes[platform].props.get("platform-name")) {
     set_prop(g_nodes[platform], "platform-name", data_cstr(plat_name));
   }
-  if (g_dt_root >= 0) {
-    set_prop(g_nodes[g_dt_root], "serial-number", data_cstr(sb.serial));
-    set_prop(g_nodes[g_dt_root], "mlb-serial-number", data_cstr(sb.mlb));
-    set_prop(g_nodes[g_dt_root], "model-number", data_cstr(sb.model_number));
-    set_prop(g_nodes[g_dt_root], "regulatory-model-number", data_cstr(sb.regulatory_model));
-    set_prop(g_nodes[g_dt_root], "region-info", data_cstr(sb.region_info));
-    if (!g_nodes[g_dt_root].props.get("platform-name")) {
-      set_prop(g_nodes[g_dt_root], "platform-name", data_cstr(plat_name));
-    }
-    for (size_t i = 0; i < g_nodes.size(); ++i) {
-      if ((g_nodes[i].planes & 2) && g_nodes[i].name == "chosen") {
-        set_prop(g_nodes[i], "unique-chip-id", data_bytes(&sb.ecid, sizeof sb.ecid));
-        set_prop(g_nodes[i], "mac-address-wifi0", data_bytes(sb.mac_wifi, 6));
-        set_prop(g_nodes[i], "mac-address-bluetooth0", data_bytes(sb.mac_bt, 6));
-        set_prop(g_nodes[i], "mac-address-ethernet0", data_bytes(sb.mac_eth, 6));
-        set_prop(g_nodes[i], "local-mac-address", data_bytes(sb.mac_wifi, 6));
-        if (!g_nodes[i].props.get("software-behavior")) {
-          uint8_t sb_mask[16] = {0x01};
-          set_prop(g_nodes[i], "software-behavior", data_bytes(sb_mask, sizeof sb_mask));
+  if (g_dt_root >= 0 && !g_nodes[g_dt_root].props.get("platform-name")) {
+    set_prop(g_nodes[g_dt_root], "platform-name", data_cstr(plat_name));
+  }
+  if (sb.serial[0] != '\0') {
+    g_default_serial = sb.serial;
+    set_prop(g_nodes[platform], "IOPlatformSerialNumber", str(sb.serial));
+    set_prop(g_nodes[platform], "IOPlatformUUID", str(sb.uuid_str));
+    set_prop(g_nodes[platform], "serial-number", data_cstr(sb.serial));
+    set_prop(g_nodes[platform], "mlb-serial-number", data_cstr(sb.mlb));
+    set_prop(g_nodes[platform], "model-number", data_cstr(sb.model_number));
+    set_prop(g_nodes[platform], "regulatory-model-number", data_cstr(sb.regulatory_model));
+    set_prop(g_nodes[platform], "region-info", data_cstr(sb.region_info));
+    if (g_dt_root >= 0) {
+      set_prop(g_nodes[g_dt_root], "IOPlatformUUID", str(sb.uuid_str));
+      set_prop(g_nodes[g_dt_root], "serial-number", data_cstr(sb.serial));
+      set_prop(g_nodes[g_dt_root], "mlb-serial-number", data_cstr(sb.mlb));
+      set_prop(g_nodes[g_dt_root], "model-number", data_cstr(sb.model_number));
+      set_prop(g_nodes[g_dt_root], "regulatory-model-number", data_cstr(sb.regulatory_model));
+      set_prop(g_nodes[g_dt_root], "region-info", data_cstr(sb.region_info));
+      for (size_t i = 0; i < g_nodes.size(); ++i) {
+        if ((g_nodes[i].planes & 2) && g_nodes[i].name == "chosen") {
+          set_prop(g_nodes[i], "unique-chip-id", data_bytes(&sb.ecid, sizeof sb.ecid));
+          set_prop(g_nodes[i], "mac-address-wifi0", data_bytes(sb.mac_wifi, 6));
+          set_prop(g_nodes[i], "mac-address-bluetooth0", data_bytes(sb.mac_bt, 6));
+          set_prop(g_nodes[i], "mac-address-ethernet0", data_bytes(sb.mac_eth, 6));
+          set_prop(g_nodes[i], "local-mac-address", data_bytes(sb.mac_wifi, 6));
+          if (!g_nodes[i].props.get("software-behavior")) {
+            uint8_t sb_mask[16] = {0x01};
+            set_prop(g_nodes[i], "software-behavior", data_bytes(sb_mask, sizeof sb_mask));
+          }
+          break;
         }
-        break;
       }
     }
   }
@@ -745,35 +748,43 @@ void add_virtual_services() {
     };
     publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
                 {{"DisplayIntegrated", make_bool(true)}});
-    // Only expose the external USB keyboard HID service when a physical keyboard is actually
-    // attached (--hw-keyboard); otherwise iOS treats a hardware keyboard as connected and hides
-    // the on-screen software keyboard on iPhone and standalone iPad. Also strip any baked-in
-    // "keyboard" (0x01/0x06) node from previously prepared registries when --hw-keyboard is off.
-    if (g_hw_keyboard) {
-      publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
-                  {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
-    } else {
-      for (size_t i = 0; i < g_nodes.size(); ++i) {
-        Node& nd = g_nodes[i];
-        const Value* p = nd.props.get("PrimaryUsagePage");
-        const Value* u = nd.props.get("PrimaryUsage");
-        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
-            p->num == 0x01 && u->num == 0x06 && conforms(nd, "IOHIDEventService")) {
-          if (nd.parent >= 0 && static_cast<size_t>(nd.parent) < g_nodes.size()) {
-            auto& siblings = g_nodes[nd.parent].children;
-            for (auto it = siblings.begin(); it != siblings.end(); ++it) {
-              if (*it == static_cast<int>(i)) {
-                siblings.erase(it);
-                break;
-              }
+    // Canonicalize the external USB keyboard HID service (0x01/0x06) into a single dynamically
+    // hot-pluggable node (g_keyboard_node). Strip any baked-in (0x01, 0x06) node from previously
+    // prepared registries first, then publish our canonical node whose runtime visibility is
+    // controlled live via PanelLink ('IDKB') + IOKit matching/termination notifications.
+    g_keyboard_node = -1;
+    for (size_t i = 0; i < g_nodes.size(); ++i) {
+      Node& nd = g_nodes[i];
+      const Value* p = nd.props.get("PrimaryUsagePage");
+      const Value* u = nd.props.get("PrimaryUsage");
+      if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+          p->num == 0x01 && u->num == 0x06 && conforms(nd, "IOHIDEventService")) {
+        if (nd.parent >= 0 && static_cast<size_t>(nd.parent) < g_nodes.size()) {
+          auto& siblings = g_nodes[nd.parent].children;
+          for (auto it = siblings.begin(); it != siblings.end(); ++it) {
+            if (*it == static_cast<int>(i)) {
+              siblings.erase(it);
+              break;
             }
           }
-          nd.parent = -1;
-          nd.planes = 0;
-          nd.chain.clear();
-          nd.props.dict.clear();
         }
+        nd.parent = -1;
+        nd.planes = 0;
+        nd.chain.clear();
+        nd.props.dict.clear();
       }
+    }
+    const int kb_idx = static_cast<int>(g_nodes.size());
+    publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
+                {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    if (static_cast<size_t>(kb_idx) < g_nodes.size()) {
+      g_keyboard_node = kb_idx;
+      uint64_t base_id = g_nodes[kb_idx].id;
+      if (base_id < 0x100000900ull) base_id = 0x100000900ull;
+      g_nodes[kb_idx].id = base_id;
+      g_local_hw_keyboard.store(g_hw_keyboard, std::memory_order_release);
+      uint64_t expected_zero = 0;
+      g_local_hw_keyboard_id.compare_exchange_strong(expected_zero, base_id, std::memory_order_acq_rel);
     }
     publish_hid("pointer", "iDroid Mouse", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
                 {{"PointerResolution", make_num(400ull << 16)}});
@@ -1242,6 +1253,75 @@ void clamp_backlight_edr() {
   }
 }
 
+// Exposes the device-tree root as IOPlatformExpertDevice in both IODeviceTree and IOService
+// planes (matching XNU's platform expert device node) and populates IOPlatformSerialNumber
+// and DeviceTree serial-number on both IOPlatformExpertDevice and AppleARMPE. libMobileGestalt
+// queries IOServiceMatching("IOPlatformExpertDevice") for IOPlatformSerialNumber; without this
+// class on a node in the registry, Settings > General > About shows "Not Available".
+void configure_platform() {
+  int platform = -1;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleARMPE" || conforms(g_nodes[i], "IOPlatformExpert")) {
+      platform = static_cast<int>(i);
+      break;
+    }
+  }
+  if (platform < 0 && g_dt_root < 0) return;
+
+  if (g_default_serial.empty()) {
+    if (g_dt_root >= 0) {
+      if (const Value* v = g_nodes[g_dt_root].props.get("serial-number"); v && !v->s.empty()) {
+        std::string s = v->s;
+        while (!s.empty() && s.back() == 0) s.pop_back();
+        if (!s.empty()) g_default_serial = std::move(s);
+      }
+    }
+    if (g_default_serial.empty() && platform >= 0) {
+      if (const Value* v = g_nodes[platform].props.get("IOPlatformSerialNumber"); v && !v->s.empty())
+        g_default_serial = v->s;
+    }
+    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
+  }
+
+  const std::string serial = g_serial_override[0] ? std::string(g_serial_override) : g_default_serial;
+  Value serial_str;
+  serial_str.t = Value::kString;
+  serial_str.s = serial;
+  Value serial_data;
+  serial_data.t = Value::kData;
+  serial_data.s = serial;
+  serial_data.s.push_back('\0');
+
+  if (platform >= 0) {
+    if (g_nodes[platform].cls == "AppleARMPE") {
+      g_nodes[platform].chain = {"AppleARMPE", "IODTPlatformExpert", "IOPlatformExpert",
+                                 "IOService", "IORegistryEntry", "OSObject"};
+      if (g_dt_root < 0)
+        g_nodes[platform].chain.insert(g_nodes[platform].chain.begin() + 3, "IOPlatformExpertDevice");
+    } else if (g_dt_root < 0 && !conforms(g_nodes[platform], "IOPlatformExpertDevice")) {
+      g_nodes[platform].chain.push_back("IOPlatformExpertDevice");
+    }
+    set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
+    set_prop(g_nodes[platform].props, "serial-number", serial_data);
+  }
+
+  if (g_dt_root >= 0) {
+    Node& dt = g_nodes[g_dt_root];
+    dt.cls = "IOPlatformExpertDevice";
+    dt.chain = {"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
+    set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
+    set_prop(dt.props, "serial-number", serial_data);
+    if (platform >= 0) {
+      for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
+        if (!dt.props.get(k)) {
+          if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
+        }
+      }
+    }
+  }
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -1280,6 +1360,7 @@ void load() {
   clamp_backlight_edr();
   size_disk();
   add_virtual_services();
+  configure_platform();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
@@ -1464,10 +1545,21 @@ bool conforms(const Node& n, const std::string& cls) {
 
 int plane_bit(const std::string& plane) { return plane == "IODeviceTree" ? 2 : 1; }
 
+int registered_plane_bit(const std::string& plane) {
+  if (plane == "IOService") return 1;
+  if (plane == "IODeviceTree") return 2;
+  return 0;
+}
+
+bool keyboard_visible();
+uint64_t node_entry_id(int node);
+
 std::vector<int> children_in(int i, int bit) {
   std::vector<int> r;
-  for (int c : g_nodes[i].children)
+  for (int c : g_nodes[i].children) {
+    if (c == g_keyboard_node && !keyboard_visible()) continue;
     if (g_nodes[c].planes & bit) r.push_back(c);
+  }
   return r;
 }
 
@@ -1544,7 +1636,7 @@ std::string path_of(int i, const std::string& plane) {
   return r;
 }
 
-bool matches(int i, const Value& m);
+bool matches(int i, const Value& m, bool ignore_keyboard_hotplug = false);
 
 bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
@@ -1554,8 +1646,10 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
-bool matches(int i, const Value& m) {
+bool matches(int i, const Value& m, bool ignore_keyboard_hotplug) {
+  if (i == g_keyboard_node && !ignore_keyboard_hotplug && !keyboard_visible()) return false;
   const Node& n = g_nodes[i];
+  if (n.planes == 0 && i != 0) return false;
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
   if (const Value* v = m.get("IOProviderClass"))
@@ -1584,9 +1678,9 @@ bool matches(int i, const Value& m) {
   if (const Value* v = m.get("IOPathMatch"))
     if (from_path(v->s) != i) return false;
   if (const Value* v = m.get("IORegistryEntryID"))
-    if (v->num != n.id) return false;
+    if (v->num != node_entry_id(i)) return false;
   if (const Value* v = m.get("IOParentMatch"))
-    if (n.parent < 0 || !matches(n.parent, *v)) return false;
+    if (n.parent < 0 || !matches(n.parent, *v, ignore_keyboard_hotplug)) return false;
   if (const Value* v = m.get("IOResourceMatch")) {
     int res = -1;
     for (size_t k = 0; k < g_nodes.size(); ++k)
@@ -1627,6 +1721,7 @@ struct Iterator {
   std::atomic<size_t> pos{0};
 };
 ObjectList<Iterator> g_iters;
+std::mutex g_iter_lock;
 struct Connection {
   int node;
   uint32_t type;
@@ -1683,6 +1778,16 @@ class Reader {
     if (n) memcpy(v.data(), p_, n * 8ull);
     p_ += n * 8ull;
     return v;
+  }
+
+  bool refs(uint64_t (&out)[8], bool wide) {
+    if (end_ - p_ < 4) return false;
+    const uint32_t count = u32();
+    const uint32_t width = wide ? sizeof(uint64_t) : sizeof(uint32_t);
+    if (count > std::size(out) || static_cast<size_t>(end_ - p_) < static_cast<size_t>(count) * width)
+      return false;
+    for (uint32_t i = 0; i < count; ++i) out[i] = wide ? u64() : u32();
+    return true;
   }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
@@ -1829,6 +1934,9 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
+  // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
+  // shown only where the host's display lets go of the GPU picture it showed before.
+  if (!by_host && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1846,9 +1954,20 @@ struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
 };
+// One of a swap's layers: its surface, the rectangle of it shown and where on the panel, in
+// pixels (x, y, width, height; a zero width is the whole surface, or the whole panel).
+struct SwapLayer {
+  uint32_t surface;
+  uint32_t src[4], dst[4];
+  // A reference to the surface from SwapEnd until the swap is off the glass, as the display
+  // takes one: the compositor may let go of a video's frame once it has given it.
+  std::shared_ptr<void> held;
+  bool ycbcr = false;  // the surface is YCbCr the scaler reads: a video's frames
+};
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
+  std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
@@ -1856,6 +1975,120 @@ struct Swap {
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
+
+// The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
+// each scaled from its rectangle into its place on the panel, YCbCr or RGB: QuartzCore gives
+// it a video's frames as a layer of their own ("detached"), with nothing else in the swap
+// where nothing covers them. The host shows one RGB picture: a swap with such a layer is put
+// together here, as the display pipe blends its layers, in a surface of the framebuffer's
+// own (one of a few, so the one the host still shows is not written); any other shows its
+// surface, as before.
+class Composer {
+ public:
+  // Whether `swap` is put together here, in a surface of the framebuffer's: one with a
+  // YCbCr layer, a video's frames, which the host cannot show (any other shows the swap's own
+  // surface).
+  static bool composes(const Swap& swap) {
+    for (const SwapLayer& l : swap.layers)
+      if (l.ycbcr) return true;
+    return false;
+  }
+
+  // The surface to show for `swap`: its own where it is one, 0 where there is nothing to show.
+  uint32_t shown(const Swap& swap) {
+    if (!composes(swap)) return swap.surface;
+    std::lock_guard<std::mutex> hold(lock_);
+    if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
+      pid_ = getpid();
+      for (Target& t : targets_) t = {};
+    }
+    Target& t = targets_[next_];
+    if (!t.id && !make(&t)) return swap.surface;
+    next_ = (next_ + 1) % kTargets;
+    iosurface::cpu_writes(t.id);
+    bool first = true;
+    for (const SwapLayer& l : swap.layers) {
+      iosurface::Props lp;
+      void* base;
+      if (!iosurface::hold(l.surface, &lp, &base)) continue;
+      if (!scaler::knows(lp)) {
+        ILOG(kMissing, "framebuffer: swap %u layer surface %u of format %#x is not shown", swap.id, l.surface,
+             lp.pixel_format);
+        iosurface::unhold(l.surface);
+        continue;
+      }
+      scaler::Rect from{float(l.src[0]), float(l.src[1]), float(l.src[2]), float(l.src[3])};
+      if (!l.src[2] || !l.src[3]) from = {0, 0, float(lp.width), float(lp.height)};
+      from.w = std::min(from.w, float(lp.width) - from.x), from.h = std::min(from.h, float(lp.height) - from.y);
+      scaler::Box to{l.dst[0], l.dst[1], l.dst[2], l.dst[3]};
+      if (!to.w || !to.h) to = {0, 0, uint32_t(t.p.width), uint32_t(t.p.height)};
+      if (from.w > 0 && from.h > 0 && to.x < t.p.width && to.y < t.p.height) {
+        to.w = std::min<uint32_t>(to.w, uint32_t(t.p.width) - to.x);
+        to.h = std::min<uint32_t>(to.h, uint32_t(t.p.height) - to.y);
+        iosurface::cpu_reads(l.surface);
+        // The bottom layer lies on black (the target is one of a swap some frames back: what
+        // it showed there is gone); those above it over what is below.
+        if (first) black_around(t, to);
+        scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
+        first = false;
+      }
+      iosurface::unhold(l.surface);
+    }
+    if (first) black_around(t, {0, 0, 0, 0});  // no layer shown: all of it black
+    return t.id;
+  }
+
+ private:
+  static constexpr int kTargets = 3;
+  struct Target {
+    uint32_t id = 0;
+    iosurface::Props p{};
+    uint8_t* base = nullptr;
+  };
+
+  // Makes the target black but for `inside` (in it), which the bottom layer covers.
+  static void black_around(const Target& t, scaler::Box inside) {
+    const uint64_t row = t.p.width * 4;
+    for (uint32_t y = 0; y < t.p.height; ++y) {
+      uint8_t* r = t.base + t.p.offset + y * t.p.bytes_per_row;
+      if (y < inside.y || y >= inside.y + inside.h || !inside.w) {
+        memset(r, 0, row);
+        continue;
+      }
+      memset(r, 0, uint64_t(inside.x) * 4);
+      memset(r + uint64_t(inside.x + inside.w) * 4, 0, row - uint64_t(inside.x + inside.w) * 4);
+    }
+  }
+
+  static bool make(Target* t) {
+    iosurface::Props p{};
+    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> reply;
+    if (iosurface::method(0, {}, std::string(), &p, out, reply) || reply.size() < 0x1c) {
+      ILOG(kMissing, "framebuffer: no surface to put a swap's layers together in");
+      return false;
+    }
+    uint32_t id;
+    memcpy(&id, reply.data() + 0x18, 4);
+    void* base;
+    if (!iosurface::hold(id, &t->p, &base)) return false;
+    if (!scaler::knows(t->p)) {  // (as made: never)
+      iosurface::unhold(id);
+      return false;
+    }
+    t->id = id, t->base = static_cast<uint8_t*>(base);
+    return true;
+  }
+
+  std::mutex lock_;
+  int pid_ = 0;
+  int next_ = 0;
+  Target targets_[kTargets];
+};
+Composer g_composer;
 
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
@@ -1932,8 +2165,19 @@ void* show_swaps(void*) {
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    // A swap put together here is a copy as well, made before it is shown: the swap before's
+    // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
+    // copy's reading of a surface the GPU draws waits for, may wait for them.)
+    const bool composed = Composer::composes(swap);
+    if (composed) {
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
+    }
+    // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
+    // the host's display has no texture of it, so it goes by the panel link.
+    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, !composed, &copied, swap.queued_ns);
     if (swap.held) iosurface::unhold(swap.surface);
+    copied = copied || composed;
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1980,7 +2224,7 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
     g_swaps.clear();
@@ -1988,7 +2232,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
     pthread_detach(thread);
@@ -2068,22 +2312,32 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
   iosurface::unhold(sid);
 }
 
+namespace {
+void reset_keyboard_subs_after_fork();
+}
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  new (&g_iter_lock) std::mutex();
+  reset_keyboard_subs_after_fork();
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
-    g_dt_root = g_battery = -1;
+    new (&g_default_serial) std::string();
+    g_dt_root = g_battery = g_keyboard_node = -1;
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
-  g_swaps.clear();
+  // (Left, not cleared: the references their layers hold are the parent's to give back.)
+  new (&g_swaps) std::deque<Swap>();
   g_swaps_pid = 0;
   g_cursor_hash = 0;
   g_cursor_hash_w = 0;
   g_cursor_hash_h = 0;
+  // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
+  new (&g_composer) Composer();
 }
 
 namespace {
@@ -2132,8 +2386,9 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down, from_edge, pending_move; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
+struct { bool scroll_active, scale_active; int scroll_source, scale_source; } g_phased_pointer;
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -2298,12 +2553,23 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
+  if (finger >= 5 || phase > 4) return;
   auto& f = g_fingers[finger];
+  if (phase == 4) {  // staged move: flushed atomically with the frame's final moved finger
+    if (!f.down) return;
+    f.x = x < 0 ? 0 : x > 1 ? 1 : x;
+    f.y = y < 0 ? 0 : y > 1 ? 1 : y;
+    f.pending_move = true;
+    return;
+  }
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  bool was_active = false;
+  for (const auto& g : g_fingers)
+    if (g.down) was_active = true;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
+  f.pending_move = false;
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
@@ -2341,20 +2607,19 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // event format without kOptCollection on the hand record.
   constexpr uint32_t kOptCollection = 1u << 1;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
   unsigned active = 0;
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
     auto& g = g_fingers[k];
     bool changed = k == finger;
+    bool batch_moved = !changed && g.down && g.pending_move;
+    g.pending_move = false;
     if (!g.down && !changed) continue;
     if (g.down) {
       ++active;
-      if (mac) {
-        sum_x += g.x;
-        sum_y += g.y;
-      }
+      sum_x += g.x;
+      sum_y += g.y;
     }
     HidDigitizerEventData e{};
     e.size = sizeof e;
@@ -2366,7 +2631,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.transducer_index = k + 1;
     e.transducer_type = kFinger;
     e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
+    uint32_t child_mask = changed ? change : (batch_moved ? (static_cast<uint32_t>(kPosition) | (g.from_edge ? static_cast<uint32_t>(kFromEdgeTip) : 0u)) : 0u);
+    e.event_mask = child_mask;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -2375,10 +2641,18 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
-  head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
+  const bool now_active = active > 0;
+  uint32_t hand_mask = 0;
+  if (was_active != now_active) hand_mask |= kRange | kTouch;
+  if (now_active && (phase == 1 || was_active)) hand_mask |= kPosition;
+  // BackBoardHIDTouchEventProcessor cancels every live contact when bit 7 (kCancel) is set
+  // on the parent hand event_mask; only set it on the hand when no contacts remain active.
+  if (phase == 3 && !now_active) hand_mask |= kCancel;
+  hand.event_mask = hand_mask;
+  head.options = kHidOptAbsolute | (now_active ? kOptRange | kOptTouch : 0);
   hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
-  hand.x = mac && active ? sum_x / active : f.x;
-  hand.y = mac && active ? sum_y / active : f.y;
+  hand.x = now_active ? sum_x / active : f.x;
+  hand.y = now_active ? sum_y / active : f.y;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
@@ -2496,7 +2770,7 @@ void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, 
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = timestamp ? timestamp : mach_time_of(d.input_time, 0);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = node_entry_id(d.node);
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -2519,19 +2793,47 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+void wheel_from_host(HidService& d, float dy, float dx = 0.f, uint32_t phase = 0, uint64_t time_ns = 0) {
   if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  const uint32_t opts = (phase & 0xffu) << 24;  // _IOHIDEventGetPhase reads options[31:24]
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
+  q.h.options = opts;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
-  q.e.type = 6;  // scroll
+  q.e.type = 6;  // kIOHIDEventTypeScroll
+  q.e.options = opts;
   q.e.x = static_cast<int32_t>(dx * 65536.f);
   q.e.y = static_cast<int32_t>(dy * 65536.f);
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Trackpad two-finger pinch zoom: IOHIDEventCreateScaleEvent (type 7, 28 bytes).
+// Disassembly of -[BKMouseEventAccumulator addScaleEvent:fromSender:] in iPadOS 27.2.1 (24B156)
+// verifies that BackBoard reads field 0x70002 (ScaleZ, +0x18) as a 16.16 incremental delta and
+// tracks gesture lifecycle via PhasedEventTracker<7> (phase 1 Began -> 2 Changed -> 4 Ended / 8 Cancelled).
+void scale_from_host(HidService& d, float scale_delta, uint32_t phase, uint64_t time_ns = 0) {
+  if (!(scale_delta > -64.f && scale_delta < 64.f)) return;
+  struct {
+    HidEventHeader h;
+    HidScrollEventData e;
+  } __attribute__((packed)) q{};
+  const uint32_t opts = (phase & 0xffu) << 24;
+  const int32_t fixed = static_cast<int32_t>(scale_delta * 65536.f);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = opts;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 7;  // kIOHIDEventTypeScale
+  q.e.options = opts;
+  q.e.x = fixed;
+  q.e.y = fixed;
+  q.e.z = fixed;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2696,12 +2998,12 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
-// Properties the HID event system sets on a service (io_registry_entry_set_properties or
+// Properties set on a HID or backlight service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void motion_properties(int node, const Request& rq) {
+void service_properties(int node, const Request& rq) {
   uint32_t count = 0;
   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
   if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
@@ -2712,6 +3014,13 @@ void motion_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
+  if (g_nodes[node].cls == "AppleARMBacklight") {
+    // CoreBrightness writes a 16.16 slider position independently of physical nits.
+    const Value* level = v.get("DisplayBrightnessSliderPosition");
+    if (level && level->t == Value::kNumber && !level->is_float() && level->num <= 65536)
+      hostlink::brightness(static_cast<uint32_t>(level->num));
+    return;
+  }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
@@ -2794,6 +3103,9 @@ struct ButtonReports {
   std::atomic<uint32_t> display_orientation;  // latest non-flat UIDeviceOrientation (1..4)
   std::atomic<uint32_t> sb_boots;
   std::atomic<uint32_t> orient_resync;
+  std::atomic<uint32_t> hw_keyboard;          // 1 when external physical keyboard is attached
+  std::atomic<uint32_t> hw_keyboard_seq;      // futex sequence bumped on attach/detach
+  std::atomic<uint64_t> hw_keyboard_id;       // dynamic IORegistryEntryID bumped on each attach
   uint32_t head, count;
   ButtonReport pending[32];
 };
@@ -2801,16 +3113,203 @@ ButtonReports* g_buttons;
 pid_t g_button_reader;
 pid_t g_orient_reader;
 
+bool keyboard_visible() {
+  if (g_keyboard_node < 0) return true;
+  if (g_buttons) return g_buttons->hw_keyboard.load(std::memory_order_acquire) != 0;
+  return g_local_hw_keyboard.load(std::memory_order_acquire);
+}
+
+uint64_t node_entry_id(int node) {
+  if (node < 0 || static_cast<size_t>(node) >= g_nodes.size()) return 0;
+  if (node == g_keyboard_node) {
+    if (g_buttons) {
+      const uint64_t dyn = g_buttons->hw_keyboard_id.load(std::memory_order_acquire);
+      if (dyn != 0) return dyn;
+    }
+    const uint64_t loc = g_local_hw_keyboard_id.load(std::memory_order_acquire);
+    if (loc != 0) return loc;
+  }
+  return g_nodes[node].id;
+}
+
+struct KbMatchSub {
+  uint64_t key;
+  uint64_t iter_id;
+  Value matching;
+  uint64_t refs[8];
+  bool publish;
+};
+
+struct KbInterestSub {
+  uint64_t key;
+  uint64_t refs[8];
+};
+
+std::mutex g_kb_sub_lock;
+std::vector<KbMatchSub> g_kb_match_subs;
+std::vector<KbInterestSub> g_kb_interest_subs;
+pid_t g_kb_watch_pid = 0;
+
+void reset_keyboard_subs_after_fork() {
+  new (&g_kb_sub_lock) std::mutex();
+  new (&g_kb_match_subs) std::vector<KbMatchSub>();
+  new (&g_kb_interest_subs) std::vector<KbInterestSub>();
+  g_kb_watch_pid = 0;
+}
+
+// Dispatches live IOKit matching (type 100/101, msgh_id 53) or kIOMessageServiceIsTerminated
+// (type 160, messageType 0xe0000010, msgh_id 53) notifications to all registrations in this process.
+void notify_local_keyboard_hotplug(bool attached) {
+  if (g_keyboard_node < 0) return;
+  if (attached) {
+    struct MatchHeader {
+      uint32_t size;
+      uint32_t type;
+      uint64_t refs[8];
+    };
+    static_assert(sizeof(MatchHeader) == 72);
+    std::lock_guard<std::mutex> hold(g_kb_sub_lock);
+    for (auto it = g_kb_match_subs.begin(); it != g_kb_match_subs.end();) {
+      if (!matches(g_keyboard_node, it->matching, /*ignore_keyboard_hotplug=*/true)) {
+        ++it;
+        continue;
+      }
+      if (Iterator* iter = g_iters.at(it->iter_id)) {
+        std::lock_guard<std::mutex> ihold(g_iter_lock);
+        const size_t pos = iter->pos.load(std::memory_order_relaxed);
+        bool already_unread = false;
+        for (size_t k = pos; k < iter->items.size(); ++k) {
+          if (iter->items[k] == g_keyboard_node) {
+            already_unread = true;
+            break;
+          }
+        }
+        if (!already_unread) iter->items.push_back(g_keyboard_node);
+      }
+      MatchHeader hdr{};
+      hdr.size = 0;
+      hdr.type = it->publish ? 100u /*kIOServicePublishNotificationType*/
+                             : 101u /*kIOServiceMatchedNotificationType*/;
+      memcpy(hdr.refs, it->refs, sizeof hdr.refs);
+      if (!ipc::io_match_notify(it->key, 53, &hdr, sizeof hdr)) {
+        it = g_kb_match_subs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  } else {
+    struct TermMessage {
+      uint32_t size;
+      uint32_t type;
+      uint64_t refs[8];
+      uint32_t message_type;
+      uint32_t pad;
+      uint64_t argument;
+    };
+    static_assert(sizeof(TermMessage) == 88);
+    std::vector<KbInterestSub> subs;
+    {
+      std::lock_guard<std::mutex> hold(g_kb_sub_lock);
+      subs.swap(g_kb_interest_subs);
+    }
+    for (const auto& sub : subs) {
+      TermMessage msg{};
+      msg.size = 16;
+      msg.type = 160u;  // kIOServiceMessageNotificationType
+      memcpy(msg.refs, sub.refs, sizeof msg.refs);
+      msg.message_type = 0xe0000010u;  // kIOMessageServiceIsTerminated
+      msg.argument = 0;
+      ipc::io_interest_notify(sub.key, 53, &msg, sizeof msg);
+    }
+  }
+}
+
+void* deliver_keyboard_hotplug(void*) {
+  if (!g_buttons) return nullptr;
+  uint32_t last_seq = g_buttons->hw_keyboard_seq.load(std::memory_order_acquire);
+  uint32_t last_state = g_buttons->hw_keyboard.load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t cur_seq = g_buttons->hw_keyboard_seq.load(std::memory_order_acquire);
+    if (cur_seq == last_seq) {
+      shm::wait(&g_buttons->hw_keyboard_seq, last_seq, -1);
+      continue;
+    }
+    last_seq = cur_seq;
+    const uint32_t cur_state = g_buttons->hw_keyboard.load(std::memory_order_acquire);
+    if (cur_state != last_state) {
+      last_state = cur_state;
+      notify_local_keyboard_hotplug(cur_state != 0);
+    }
+  }
+}
+
+void ensure_keyboard_hotplug_watcher() {
+  if (!g_buttons) return;
+  const pid_t self = getpid();
+  if (g_kb_watch_pid == self) return;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, deliver_keyboard_hotplug, nullptr) == 0) {
+    pthread_detach(t);
+    g_kb_watch_pid = self;
+  }
+}
+
 // Under g_hid_lock. The ringer is a persistent switch, handled separately.
 std::map<uint32_t, std::set<int>> g_key_sources;
 
 void panel_key(uint32_t key, bool down) {
   const uint32_t page = key >> 16, usage = key & 0xffff;
-  HidService* d = (page == kUsagePageKeyboard)
+  HidService* d = (page == kUsagePageKeyboard && keyboard_visible())
                       ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
                       : nullptr;
   if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
   if (d) enqueue_key(*d, page, usage, down);
+}
+
+// Lock held on g_hid_lock. Updates cross-process keyboard attachment state and fires notifications.
+void apply_hardware_keyboard_locked(bool attached) {
+  g_hw_keyboard = attached;
+  const bool was_attached = keyboard_visible();
+  if (was_attached == attached) return;
+
+  if (!attached) {
+    // Release any held keyboard keys while the HID service queue is still live.
+    for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
+      if ((it->first >> 16) == kUsagePageKeyboard) {
+        panel_key(it->first, false);
+        it = g_key_sources.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (HidService* kb = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)) {
+      kb->notify_port = 0;
+    }
+  } else {
+    if (g_buttons) {
+      uint64_t cur_id = g_buttons->hw_keyboard_id.load(std::memory_order_acquire);
+      if (cur_id < 0x100000900ull) cur_id = 0x100000900ull;
+      g_buttons->hw_keyboard_id.store(cur_id + 1, std::memory_order_release);
+    } else {
+      uint64_t cur_id = g_local_hw_keyboard_id.load(std::memory_order_acquire);
+      if (cur_id < 0x100000900ull) cur_id = 0x100000900ull;
+      g_local_hw_keyboard_id.store(cur_id + 1, std::memory_order_release);
+    }
+  }
+
+  g_local_hw_keyboard.store(attached, std::memory_order_release);
+  if (g_buttons) {
+    g_buttons->hw_keyboard.store(attached ? 1u : 0u, std::memory_order_release);
+    shm::wake_all(&g_buttons->hw_keyboard_seq);
+  } else {
+    notify_local_keyboard_hotplug(attached);
+  }
+  if (g_buttons && g_kb_watch_pid != getpid()) {
+    notify_local_keyboard_hotplug(attached);
+  }
+  logf("ikernel: hardware keyboard %s (entry_id=%#llx)",
+       attached ? "attached" : "detached",
+       static_cast<unsigned long long>(node_entry_id(g_keyboard_node)));
 }
 
 void input_from_host(const hostlink::Input& in) {
@@ -2818,7 +3317,14 @@ void input_from_host(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kStylus) {
     HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
     if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!s) return;
+    if (!s || !s->queue || !s->notify_port) return;
+    // Suppress hover-only Pencil reports while direct finger touches are down so iPadOS
+    // Pencil Hover palm rejection does not cancel two-finger undo/zoom gestures in GoodNotes.
+    if (in.a <= 1) {
+      for (const auto& f : g_fingers) {
+        if (f.down) return;
+      }
+    }
     if (in.a == 3) {  // STYLUS_DOWN
       if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
         stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
@@ -2848,13 +3354,23 @@ void input_from_host(const hostlink::Input& in) {
     if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
       HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
       if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
+      if (s && s->queue && s->notify_port) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
       else g_stylus = {};
     }
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+      }
+    }
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source == in.source) {
+        g_phased_pointer.scroll_active = false;
+        wheel_from_host(*p, 0.f, 0.f, 8 /*kIOHIDEventPhaseCancelled*/, 0);
+      }
+      if (g_phased_pointer.scale_active && g_phased_pointer.scale_source == in.source) {
+        g_phased_pointer.scale_active = false;
+        scale_from_host(*p, 0.f, 8 /*kIOHIDEventPhaseCancelled*/, 0);
       }
     }
     bool release = false;
@@ -2868,26 +3384,6 @@ void input_from_host(const hostlink::Input& in) {
     }
     return;
   }
-  if (in.kind == hostlink::Input::kStylus) {
-    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!s || !s->queue || !s->notify_port) return;
-    if (in.a == 3) {  // STYLUS_DOWN
-      if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (in.a == 0) {  // STYLUS_HOVER_ENTER
-      if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source != in.source) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (g_stylus.source != in.source) {
-      return;
-    }
-    stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
-    return;
-  }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
@@ -2895,6 +3391,16 @@ void input_from_host(const hostlink::Input& in) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
+        // Exit hover-only stylus proximity before direct finger contact begins so iPadOS
+        // Pencil Hover palm rejection never swallows two-finger undo or pinch gestures.
+        if (g_stylus.in_range && !g_stylus.touching) {
+          HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+          if (!s) s = d;
+          if (s->queue && s->notify_port)
+            stylus_from_host(*s, 2 /*HOVER_EXIT*/, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+          else
+            g_stylus.in_range = false;
+        }
         // A new panel may already be taking input while the old connection is closing.
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
@@ -3031,9 +3537,38 @@ void input_from_host(const hostlink::Input& in) {
       pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }
   } else if (in.kind == hostlink::Input::kWheel) {
+    if (in.b == 1) {  // phased trackpad pinch scale
+      HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+      if (!p) return;
+      const uint32_t phase = in.a & 0xffu;
+      if (phase & 0x81u) {  // Began or MayBegin
+        if (g_phased_pointer.scale_active && g_phased_pointer.scale_source != in.source)
+          scale_from_host(*p, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scale_active = true;
+        g_phased_pointer.scale_source = in.source;
+      } else if (!g_phased_pointer.scale_active || g_phased_pointer.scale_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scale_active = false;  // Ended or Cancelled
+      scale_from_host(*p, in.y, phase, in.time_ns);
+      return;
+    }
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) wheel_from_host(*d, in.y, in.x);
+    if (!d) return;
+    const uint32_t phase = in.a & 0xffu;
+    if (phase != 0) {
+      if (phase & 0x81u) {
+        if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source != in.source)
+          wheel_from_host(*d, 0.f, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scroll_active = true;
+        g_phased_pointer.scroll_source = in.source;
+      } else if (!g_phased_pointer.scroll_active || g_phased_pointer.scroll_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scroll_active = false;
+    }
+    wheel_from_host(*d, in.y, in.x, phase, in.time_ns);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
@@ -3060,6 +3595,8 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
     static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
     if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
+  } else if (in.kind == hostlink::Input::kHardwareKeyboard) {
+    apply_hardware_keyboard_locked(in.a != 0);
   }
 }
 
@@ -3239,6 +3776,14 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 void init_input() {
   g_buttons = shm::make<ButtonReports>();
+  g_buttons->hw_keyboard.store(g_hw_keyboard ? 1u : 0u, std::memory_order_release);
+  g_buttons->hw_keyboard_id.store(0x100000900ull, std::memory_order_release);
+}
+
+void set_hardware_keyboard(bool attached) {
+  load();
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  apply_hardware_keyboard_locked(attached);
 }
 
 void note_springboard_exec() {
@@ -3319,14 +3864,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2802: {  // io_iterator_next
       int item = -1;
       if (iter) {
-        const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
-        if (i < iter->items.size()) item = iter->items[i];
+        std::lock_guard<std::mutex> hold(g_iter_lock);
+        const size_t i = iter->pos.load(std::memory_order_relaxed);
+        if (i < iter->items.size()) {
+          item = iter->items[i];
+          iter->pos.store(i + 1, std::memory_order_relaxed);
+        }
       }
       out.ports.push_back(object_port(item));
       return true;
     }
     case 2803:  // io_iterator_reset
-      if (iter) iter->pos.store(0, std::memory_order_relaxed);
+      if (iter) {
+        std::lock_guard<std::mutex> hold(g_iter_lock);
+        iter->pos.store(0, std::memory_order_relaxed);
+      }
       return true;
     case 2834:  // io_iterator_is_valid
       out.u32(1);
@@ -3355,22 +3907,45 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       else out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches
+    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current + hotplug matches
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
+      uint64_t refs[8] = {};
+      const bool has_refs = (rq.nports == 1) && rd.refs(refs, rq.id == 2868 || rq.id == 2884);
       Value m;
       std::vector<int> found;
-      if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
-        found = match_all(m);
+      const bool publish_kind = (type == "IOServiceFirstPublish" || type == "IOServicePublish");
+      const bool match_kind = (type == "IOServiceFirstMatch" || type == "IOServiceMatched");
+      const bool valid = parse_matching(ms, &m) && (publish_kind || match_kind);
+      if (valid) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
+      if (valid && has_refs && g_keyboard_node >= 0 &&
+          matches(g_keyboard_node, m, /*ignore_keyboard_hotplug=*/true)) {
+        const uint64_t iter_id = g_iters.add(std::move(found));
+        const uint64_t notifier = ipc::io_match_create(rq.ports[0], iter_id);
+        if (notifier) {
+          {
+            std::lock_guard<std::mutex> hold(g_kb_sub_lock);
+            KbMatchSub sub{};
+            sub.key = notifier;
+            sub.iter_id = iter_id;
+            sub.matching = std::move(m);
+            memcpy(sub.refs, refs, sizeof sub.refs);
+            sub.publish = publish_kind;
+            g_kb_match_subs.push_back(std::move(sub));
+          }
+          ensure_keyboard_hotplug_watcher();
+          out.ports.push_back(0);
+          out.reply_notifier = notifier;
+          return true;
+        }
+        out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, iter_id));
+        return true;
+      }
       out.ports.push_back(iterator_port(found));
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
-      // The notification object. Of the services here only the battery changes: its
-      // clients hear of every new reading. A null object reads as a failure
-      // (IORegisterForSystemPower's callers give up).
       std::string type;
       uint64_t refs[8] = {};
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
@@ -3387,6 +3962,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
           out.ports.push_back(0);  // IPC transfers the kernel-owned right into this descriptor.
+          out.reply_notifier = notifier;
+          return true;
+        }
+      }
+      if (node >= 0 && node == g_keyboard_node && type == "IOGeneralInterest" && keyboard_visible()) {
+        const uint64_t notifier = ipc::io_interest_create(rq.ports[0], static_cast<uint64_t>(node));
+        if (notifier) {
+          {
+            std::lock_guard<std::mutex> hold(g_kb_sub_lock);
+            KbInterestSub sub{};
+            sub.key = notifier;
+            memcpy(sub.refs, refs, sizeof sub.refs);
+            g_kb_interest_subs.push_back(sub);
+          }
+          ensure_keyboard_hotplug_watcher();
+          out.ports.push_back(0);
           out.reply_notifier = notifier;
           return true;
         }
@@ -3443,7 +4034,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2871:  // io_registry_entry_get_registry_entry_id
-      out.u64(node >= 0 ? g_nodes[node].id : 0);
+      out.u64(node >= 0 ? node_entry_id(node) : 0);
       return true;
     case 2813: case 2814: case 2833: case 2806: {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
@@ -3498,8 +4089,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Value* v = nullptr;
       Value snapshot;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = node_properties(c, snapshot).get(nm.c_str());
+      if (options & 2) {
+        for (int c = node; c >= 0 && !v; c = g_nodes[c].parent)
+          v = node_properties(c, snapshot).get(nm.c_str());
+      } else if (options & 1) {
+        v = node_properties(node, snapshot).get(nm.c_str());
+        const int bit = registered_plane_bit(plane);
+        if (!v && bit && (g_nodes[node].planes & bit)) {
+          std::vector<uint8_t> visited(g_nodes.size(), 0);
+          std::deque<int> q;
+          q.push_back(node);
+          visited[static_cast<size_t>(node)] = 1;
+          while (!q.empty() && !v) {
+            int c = q.front();
+            q.pop_front();
+            for (int ch : children_in(c, bit)) {
+              if (visited[static_cast<size_t>(ch)]) continue;
+              visited[static_cast<size_t>(ch)] = 1;
+              v = node_properties(ch, snapshot).get(nm.c_str());
+              if (v) break;
+              q.push_back(ch);
+            }
+          }
+        }
+      } else {
+        v = node_properties(node, snapshot).get(nm.c_str());
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -3633,6 +4248,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
+      } else if (c.node == g_keyboard_node) {
+        __atomic_store_n(&h->queue[1], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->queue[2], 0u, __ATOMIC_RELEASE);
       }
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
@@ -3661,8 +4279,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) {
-          motion_properties(n, rq);
+        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService"))) {
+          service_properties(n, rq);
         } else if (n >= 0 && g_nodes[n].cls == "IODTNVRAM") {
           uint32_t count = 0;
           if (rq.bits & 0x80000000u) memcpy(&count, rq.body, 4);
@@ -3709,6 +4327,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
+      if (node == g_keyboard_node && !keyboard_visible()) {
+        out.ret = kIOReturnNotAttached;
+        return true;
+      }
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
@@ -3889,6 +4511,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
+      } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
+        out.ret = scaler::method(selector, inband);
+        if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
         // fired.
@@ -4008,6 +4633,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             swap.surface = ids[l];
           }
+          // Each layer's rectangles: the part of its surface shown at 0xac and where on the
+          // panel at 0x10c, 16 bytes a layer (x, y, width, height).
+          if (!cursor_only && inband.size() >= 0x14c)
+            for (int l = 0; l < 4; ++l) {
+              if (!ids[l + 1]) continue;
+              if (mac && l == 1) continue;
+              SwapLayer layer{ids[l + 1], {}, {}, nullptr, false};
+              memcpy(layer.src, inband.data() + 0xac + 0x10 * l, 16);
+              memcpy(layer.dst, inband.data() + 0x10c + 0x10 * l, 16);
+              iosurface::Props lp;
+              void* base;
+              const uint32_t id = layer.surface;
+              if (iosurface::hold(id, &lp, &base)) {
+                layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
+                layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
+              }
+              swap.layers.push_back(layer);
+            }
           if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
@@ -4021,7 +4664,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
-          if (!mac || swap.surface || !swap.waits.empty() || !swap.signals.empty()) {
+          if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
           }
         }
@@ -4153,6 +4796,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   }
   (void)kIOReturnUnsupported;
   (void)kIOReturnNoDevice;
+}
+
+void set_serial(const char* serial) {
+  Hold hold(g_load_lock);
+  if (!serial || !serial[0]) {
+    g_serial_override[0] = '\0';
+  } else {
+    snprintf(g_serial_override, sizeof g_serial_override, "%s", serial);
+  }
+  if (g_loaded.load(std::memory_order_acquire)) configure_platform();
 }
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }

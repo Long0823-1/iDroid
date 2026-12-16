@@ -90,56 +90,60 @@ struct Port {
   std::atomic<uint32_t> seq;      // bumped on every arrival (shared futex)
   std::atomic<uint32_t> waiters;  // receivers and semaphore waiters on &seq
   uint32_t gen;                   // bumped on every alloc_port(); distinguishes recycled slots
+  // Hot lifecycle and right fields packed into the leading cache lines so first-time
+  // port_allocate/port_destruct cycles never dirty cold auxiliary fields.
   bool used;
   bool alive;
   Kind kind;
   mig::Kobj kobj;
-  uint64_t kobj_data;
-  uint32_t interest_service;  // retained provider port for kIoInterest
-  bool interest_active;       // the registration reply has been received
-  Msg* interest_pending;      // latest change waiting for that reply
-  bool interest_queued;       // a callback waits unread at the wake port: it says it all
-  int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
-  Msg* head;
-  Msg* tail;
-  uint32_t count;
-  uint32_t seqno;
-  // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
-  // the set of every mode): `sets` lists them, and a set lists its `members`. Both lists
-  // live in the shared arena and grow as needed.
-  uint32_t* sets;
-  uint32_t nsets, cap_sets;
-  uint32_t* members;
-  uint32_t nmembers, cap_members;
-  // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
-  SoDnRef* so_dn;
-  uint32_t nso_dn, cap_so_dn;
-  int32_t srights;
-  uint32_t mscount;
-  NotifyRef ns_notify;
-  uint64_t context;
-  int32_t hook_task;          // task whose kevent watches this port (-1: none)
-  uint64_t hook_cookie;
+  uint8_t nref_tasks;
+  bool ref_overflow;
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
-  uint64_t deadline;
   bool armed;
-  // An eventlink's end (kobj_data: its count): the other end; how a thread is associated
-  // with this one (kEventlink*: ipc.h), and the association's generation, which each
-  // disassociation moves on; and whether a wait is pending on it.
-  uint32_t el_peer, el_peer_gen;
+  bool interest_active;       // the registration reply has been received
+  bool interest_queued;       // a callback waits unread at the wake port: it says it all
   uint8_t el_assoc;
-  uint32_t el_assoc_gen;
   bool el_waiting;
-  NotifyRef pd_notify;  // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
-  int32_t owner_task;  // kernel objects that are a task's (its threads, its semaphores): that
-                       // task; they end with it. -1: none
-  uint32_t owner_prev, owner_next;  // intrusive list on owner_task's owned_head
+  int32_t recv_task;          // task holding the receive right (-1: none, in transit or kernel)
+  int32_t hook_task;          // task whose kevent watches this port (-1: none)
+  int32_t owner_task;         // kernel objects that are a task's (threads, semaphores); -1: none
+  int32_t srights;
+  uint32_t cap_sets;
+  uint32_t cap_so_dn;
+  Msg* head;
+  NotifyRef pd_notify;        // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
   // Tasks currently holding a rev(t)[id] entry for this port. Most ports have 1-2 holders,
   // so kill_port() touches only those instead of scanning all task_hi rev tables.
   static constexpr uint8_t kInlineRefTasks = 8;
   int16_t ref_tasks[kInlineRefTasks];
-  uint8_t nref_tasks;
-  bool ref_overflow;
+  Msg* tail;
+  uint32_t count;
+  uint32_t seqno;
+  uint32_t mscount;
+  uint32_t nsets;
+  // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
+  // the set of every mode): `sets` lists them, and a set lists its `members`. Both lists
+  // live in the shared arena and grow as needed.
+  uint32_t* sets;
+  uint32_t* members;
+  uint32_t nmembers, cap_members;
+  // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
+  SoDnRef* so_dn;
+  uint32_t nso_dn;
+  uint32_t interest_service;  // retained provider port for kIoInterest
+  uint64_t kobj_data;
+  uint64_t interest_wake;     // retained wake port_key for kIoInterest / matching kIoIterator
+  Msg* interest_pending;      // latest change waiting for that reply
+  NotifyRef ns_notify;
+  uint64_t context;
+  uint64_t hook_cookie;
+  uint64_t deadline;
+  // An eventlink's end (kobj_data: its count): the other end; how a thread is associated
+  // with this one (kEventlink*: ipc.h), and the association's generation, which each
+  // disassociation moves on; and whether a wait is pending on it.
+  uint32_t el_peer, el_peer_gen;
+  uint32_t el_assoc_gen;
+  uint32_t owner_prev, owner_next;  // intrusive list on owner_task's owned_head
 };
 
 struct Entry {
@@ -271,6 +275,11 @@ struct IpcHold {
   ~IpcHold() {
     g_wakes = nullptr;
     g_gone_handles = nullptr;
+    if (__builtin_expect(batch.n == 0 && handles.n == 0, 1)) {
+      g->lock.unlock();
+      return;
+    }
+    shm::QuiesceGuard deferred;
     g->lock.unlock();
     batch.flush();
     handles.flush();
@@ -335,16 +344,21 @@ void free_port(uint32_t id) {
 
 uint32_t alloc_port(Kind kind) {
   uint32_t id = 0;
+  bool fresh = false;
   if (g->port_hi < kMaxPorts) {
     id = g->port_hi++;
+    fresh = true;
   } else if (g->port_free_head != g->port_free_tail) {
     id = g->port_free_q[g->port_free_head];
     g->port_free_head = (g->port_free_head + 1) & (kMaxPorts - 1);
   }
   if (id) {
     Port& p = g->ports[id];
-    // Reset all non-atomic fields while leaving seq, waiters, and gen intact.
-    memset(reinterpret_cast<uint8_t*>(&p) + offsetof(Port, used), 0, sizeof(Port) - offsetof(Port, used));
+    // Fresh slots come from shm::make<Ipc>()'s zero-filled arena; only recycled slots
+    // need non-atomic fields cleared while leaving seq, waiters, and gen intact.
+    if (!fresh) {
+      memset(reinterpret_cast<uint8_t*>(&p) + offsetof(Port, used), 0, sizeof(Port) - offsetof(Port, used));
+    }
     if (++p.gen == 0) p.gen = 1;
     p.seq.fetch_add(1, std::memory_order_release);
     p.used = true;
@@ -565,6 +579,7 @@ bool in_set(const Port& p, uint32_t set_id) {
 // Port `id` leaves every set it is a member of.
 void leave_sets(uint32_t id) {
   Port& p = g->ports[id];
+  if (!p.cap_sets) return;
   for (uint32_t i = 0; i < p.nsets; ++i) {
     Port& s = g->ports[p.sets[i]];
     list_remove(s.members, s.nmembers, id);
@@ -704,9 +719,11 @@ void drop_send(uint32_t id) {
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
-      if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
+      if ((p.kobj == mig::Kobj::kIoInterest ||
+           (p.kobj == mig::Kobj::kIoIterator && p.interest_wake)) &&
+          p.alive) {
         destroy_msg(p.interest_pending);
-        const uint32_t wake = port_for_key(p.kobj_data);
+        const uint32_t wake = port_for_key(p.interest_wake);
         drop_io_callbacks(wake, port_key(id));
         drop_send(wake);
         drop_send(p.interest_service);
@@ -865,12 +882,14 @@ void kill_port(uint32_t id, bool wake_self) {
   }
   p.alive = false;
   p.recv_task = -1;
-  while (Msg* m = p.head) {
-    p.head = m->next;
-    destroy_msg(m);
+  if (p.head) {
+    while (Msg* m = p.head) {
+      p.head = m->next;
+      destroy_msg(m);
+    }
+    p.tail = nullptr;
+    p.count = 0;
   }
-  p.tail = nullptr;
-  p.count = 0;
   leave_sets(id);
   auto kill_entry = [&](uint32_t t, uint32_t idx, bool clear_reverse) {
     if (!g->tasks[t].used) return;
@@ -909,7 +928,7 @@ void kill_port(uint32_t id, bool wake_self) {
     for (uint8_t i = 0; i < n; ++i) snap[i] = p.ref_tasks[i];
     for (uint8_t i = 0; i < n; ++i) kill_in_task(static_cast<uint32_t>(snap[i]));
   }
-  if (p.so_dn) {
+  if (p.cap_so_dn) {
     SoDnRef* list = p.so_dn;
     uint32_t n = p.nso_dn;
     p.so_dn = nullptr;
@@ -1223,7 +1242,7 @@ void activate_io_interest(uint64_t key) {
   notifier.interest_active = true;
   if (Msg* pending = notifier.interest_pending) {
     notifier.interest_pending = nullptr;
-    if (const uint32_t wake = port_for_key(notifier.kobj_data)) {
+    if (const uint32_t wake = port_for_key(notifier.interest_wake)) {
       notifier.interest_queued = true;
       enqueue(wake, pending);
     } else {
@@ -2743,6 +2762,7 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   Port& notifier = g->ports[id];
   notifier.kobj = mig::Kobj::kIoInterest;
   notifier.kobj_data = port_key(wake->port);
+  notifier.interest_wake = notifier.kobj_data;
   notifier.interest_service = service;
   notifier.srights = 1;
   return port_key(id);
@@ -2758,7 +2778,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   const uint32_t id = port_for_key(key);
   if (!id) return false;
   Port& notifier = g->ports[id];
-  const uint32_t dest = port_for_key(notifier.kobj_data);
+  const uint32_t dest = port_for_key(notifier.interest_wake);
   if (!dest) return false;
   // Every callback says the same (the gauge changed: read it), so one unread is enough,
   // even while its receiver is suspended.
@@ -2775,6 +2795,49 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].type = 0;
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
+  m->body_len = size;
+  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
+  memcpy(m->body, body, size);
+  if (notifier.interest_active) {
+    notifier.interest_queued = true;
+    enqueue(dest, m);
+  } else {
+    destroy_msg(notifier.interest_pending);
+    notifier.interest_pending = m;
+  }
+  return true;
+}
+
+uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data) {
+  IpcHold h;
+  Entry* wake = entry(wake_port);
+  if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
+      g->ports[wake->port].kind != Kind::kNormal) return 0;
+  g->ports[wake->port].srights++;
+  const uint32_t id = alloc_port(Kind::kKobj);
+  Port& notifier = g->ports[id];
+  notifier.kobj = mig::Kobj::kIoIterator;
+  notifier.kobj_data = iter_data;
+  notifier.interest_wake = port_key(wake->port);
+  notifier.srights = 1;
+  return port_key(id);
+}
+
+bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return false;
+  Port& notifier = g->ports[id];
+  const uint32_t dest = port_for_key(notifier.interest_wake);
+  if (!dest) return false;
+  if (notifier.interest_queued) return true;
+  Msg* m = shm::make<Msg>();
+  m->id = msg_id;
+  m->bits = 0;
+  m->dest_right = R_SEND;
+  m->io_notifier = key;
+  m->ndesc = 0;
+  m->descs = nullptr;
   m->body_len = size;
   m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
   memcpy(m->body, body, size);

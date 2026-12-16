@@ -1,0 +1,23 @@
+diff -ruN -x .git tq3-before/kernel/proc.cpp tq3/kernel/proc.cpp
+--- tq3-before/kernel/proc.cpp	2026-12-16 09:29:35.861235334 +0900
++++ tq3/kernel/proc.cpp	2026-12-16 09:33:32.538401244 +0900
+@@ -458,6 +458,19 @@
+   snprintf(g_exe_path, 1024, "%s", path_buf);
+   ipc::set_reclaim_buffer(0, 0);
+   snprintf(self().path, sizeof self().path, "%s", path_buf);
++  if (g_sileo_enabled && strstr(path_buf, "/var/jb/") &&
++      strcmp(path_buf, "/var/jb/usr/bin/login") != 0 &&
++      strcmp(path_buf, "/private/var/jb/usr/bin/login") != 0) {
++    char hp[path::kMax];
++    struct stat st;
++    const char* base = strrchr(path_buf, '/');
++    bool known_setuid = base && (strcmp(base + 1, "su") == 0 || strcmp(base + 1, "sudo") == 0);
++    if (known_setuid || (path::resolve(path_buf, true, hp) == 0 && stat(hp, &st) == 0 &&
++                         (st.st_mode & S_ISUID))) {
++      shm::Hold h(g->lock);
++      self().cred.euid = self().cred.svuid = 0;
++    }
++  }
+   set_comm(self(), path_buf);
+   hold_image(path_buf);
+ 

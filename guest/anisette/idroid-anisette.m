@@ -2675,6 +2675,9 @@ static IMP gOrigAMSKeybagSync = NULL;
 static IMP gOrigAMSKeybagSyncLegacy = NULL;
 static IMP gOrigAMSKeybagImport = NULL;
 static IMP gOrigAMSKeybagImportLegacy = NULL;
+static BOOL gHookedAMSDebug = NO;
+static IMP gOrigAMSRespDecode = NULL;
+static IMP gOrigAMSAuthSanitizeErr = NULL;
 
 static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger type) {
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
@@ -3026,6 +3029,62 @@ static BOOL hooked_amsKeybagImportLegacy(id self, SEL _cmd, NSData *data, NSErro
   return NO;
 }
 
+static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
+  NSError *decErr = nil;
+  id out = gOrigAMSRespDecode
+               ? ((id (*)(id, SEL, id, NSError **))gOrigAMSRespDecode)(self, _cmd, result, &decErr)
+               : nil;
+  @try {
+    id task = [result respondsToSelector:@selector(task)] ? [result valueForKey:@"task"] : nil;
+    NSURL *u = [task respondsToSelector:@selector(originalRequest)]
+                   ? ((NSURLSessionTask *)task).originalRequest.URL
+                   : nil;
+    NSString *us = u.absoluteString ?: @"";
+    if ([us containsString:@"auth.itunes.apple.com"] || [us containsString:@"buy.itunes.apple.com"]) {
+      NSData *d = [result respondsToSelector:@selector(data)] ? [result valueForKey:@"data"] : nil;
+      NSInteger sc = 0;
+      if ([result respondsToSelector:@selector(responseStatusCode)]) {
+        sc = [[result valueForKey:@"responseStatusCode"] integerValue];
+      }
+      logRedactedGSAResponse(us, sc, [d isKindOfClass:[NSData class]] ? d : nil, decErr);
+      id obj = [out respondsToSelector:@selector(object)] ? [out valueForKey:@"object"] : nil;
+      if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *od = (NSDictionary *)obj;
+        NSArray *ok = [[od allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        id ft = od[@"failureType"];
+        id cm = od[@"customerMessage"];
+        id dlg = od[@"dialog"];
+        NSString *dlgInfo = @"";
+        if ([dlg isKindOfClass:[NSDictionary class]]) {
+          dlgInfo = [NSString stringWithFormat:@" dlg=(msg=%@,exp=%@)",
+                                               ((NSDictionary *)dlg)[@"message"],
+                                               ((NSDictionary *)dlg)[@"explanation"]];
+        }
+        alog(@"AMS decode sc=%ld url=%@ objKeys=[%@] failureType=%@ customerMessage=%@%@ err=%@",
+             (long)sc, safeURLString(u), [ok componentsJoinedByString:@","], ft, cm, dlgInfo,
+             formatErrChain(decErr));
+      } else {
+        alog(@"AMS decode sc=%ld url=%@ dataLen=%lu outObj=%@ err=%@",
+             (long)sc, safeURLString(u), (unsigned long)([d isKindOfClass:[NSData class]] ? d.length : 0),
+             NSStringFromClass([obj class]), formatErrChain(decErr));
+      }
+    }
+  } @catch (NSException *ignored) {
+  }
+  if (error) *error = decErr;
+  return out;
+}
+
+static id hooked_amsAuthSanitizeErr(id self, SEL _cmd, NSError *err) {
+  if (err) {
+    alog(@"AMSAuthenticateTask error=%@", formatErrChain(err));
+  }
+  if (gOrigAMSAuthSanitizeErr) {
+    return ((id (*)(id, SEL, id))gOrigAMSAuthSanitizeErr)(self, _cmd, err);
+  }
+  return err;
+}
+
 static void installAMSHooksIfPresent(void) {
   Class amsAni = NSClassFromString(@"AMSAnisette");
   if (amsAni) {
@@ -3109,6 +3168,26 @@ static void installAMSHooksIfPresent(void) {
       alog(@"hooked AMSKeybag (sync=%d leg=%d imp=%d impLeg=%d relay=%d)",
            (int)(k1 != NULL), (int)(k2 != NULL), (int)(i1 != NULL), (int)(i2 != NULL),
            (int)(resolveKbsyncURL().length > 0));
+    }
+  }
+  Class amsDec = NSClassFromString(@"AMSURLResponseDecoder");
+  Class amsAuth = NSClassFromString(@"AMSAuthenticateTask");
+  if (amsDec || amsAuth) {
+    [gLock lock];
+    BOOL doneD = gHookedAMSDebug;
+    if (!doneD) gHookedAMSDebug = YES;
+    [gLock unlock];
+    if (!doneD) {
+      if (amsDec) {
+        Method dm = class_getInstanceMethod(amsDec, NSSelectorFromString(@"resultFromResult:error:"));
+        if (dm) gOrigAMSRespDecode = method_setImplementation(dm, (IMP)hooked_amsRespDecode);
+      }
+      if (amsAuth) {
+        Method am = class_getInstanceMethod(amsAuth, NSSelectorFromString(@"_sanitizeError:"));
+        if (am) gOrigAMSAuthSanitizeErr = method_setImplementation(am, (IMP)hooked_amsAuthSanitizeErr);
+      }
+      alog(@"hooked AMSDebug (dec=%d auth=%d)",
+           (int)(gOrigAMSRespDecode != NULL), (int)(gOrigAMSAuthSanitizeErr != NULL));
     }
   }
 }

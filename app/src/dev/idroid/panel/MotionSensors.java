@@ -316,12 +316,9 @@ final class MotionSensors implements SensorEventListener {
         displayOrientation = orient;
         // Always keep the kernel's non-flat display_orientation up to date even while lying flat.
         link.sensor(0, ORIENTATION, orient, 0, 1);
-        int cur = changed ? orient : effectiveOrientation();
-        if (micros[ORIENTATION] != 0 && held != cur) {
-            held = cur;
-            link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
-        } else {
-            link.sensor(0, ORIENTATION, orient, 0, 1);
+        if (micros[ORIENTATION] != 0 && held != orient) {
+            held = orient;
+            link.sensor(System.nanoTime(), ORIENTATION, orient, 0, 0);
         }
     }
 

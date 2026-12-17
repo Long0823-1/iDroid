@@ -108,13 +108,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * to iPadOS, for its own pinches, and takes them again. A phone's panel fills this screen
      * and a watch has its case: neither has this.
      */
-    static final String PAD_ZOOM = "ipad-zoom";
+    static final String PAD_ZOOM_ENABLED = "ipad-zoom";
+    static final String PAD_ZOOM = "pad_zoom_panel";  // panel prefs: two fingers zoom the view, not iPadOS
     static final String POINTER_CAPTURE = "pointer-capture";
     private final ZoomButton zoomButton;  // iPad only
     private boolean padZoomEnabled;       // main thread: whether the iPad panel zoom feature is enabled
     private boolean pointerCaptureEnabled;  // main thread: auto-capture mouse pointer on iOS/iPadOS
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
-    static final String PAD_ZOOM = "pad_zoom_panel";  // panel prefs: two fingers zoom the view, not iPadOS
     private boolean zoomTakes = false;  // main thread: false lets 2-finger pinches reach iPadOS (e.g. GoodNotes) by default
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
@@ -650,7 +650,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Default off on tablets (screen already large enough for iPadOS), on on phones. */
     static boolean isPadZoomEnabled(Context context) {
         boolean defaultOn = context.getResources().getConfiguration().smallestScreenWidthDp < 600;
-        return context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PAD_ZOOM, defaultOn);
+        return context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PAD_ZOOM_ENABLED, defaultOn);
     }
 
     /** Default on for iOS / iPadOS so physical mice are not clamped by Android screen edges. */

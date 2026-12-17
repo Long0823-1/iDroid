@@ -41,7 +41,6 @@ final class HomeReady {
     private final Activity activity;
     private final GuestShare share;
     private final Runnable onHomeReady;
-    private final android.app.Activity activity;
     private FileObserver observer;
     private long lastNotifiedStamp = -1L;
 
@@ -55,7 +54,6 @@ final class HomeReady {
         this.activity = c instanceof Activity ? (Activity) c : null;
         this.share = share;
         this.onHomeReady = onHomeReady;
-        this.activity = c instanceof android.app.Activity ? (android.app.Activity) c : null;
     }
 
     /** Tells the panel now, and when the file comes. */

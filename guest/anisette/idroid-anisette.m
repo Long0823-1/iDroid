@@ -1215,6 +1215,18 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
       if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
         [mreq setValue:sanitizeGSAUserAgent(ua) forHTTPHeaderField:@"User-Agent"];
       }
+      if (gMescalURL.length > 0 &&
+          ([host containsString:@"auth.itunes.apple.com"] ||
+           [host containsString:@"buy.itunes.apple.com"])) {
+        // Apple's Store auth/buy endpoints verify that X-Apple-ActionSignature (Mescal/SAP)
+        // matches the platform family declared in User-Agent; align to macOS AMS/1 when
+        // signatures are minted by a macOS Mescal relay.
+        [mreq setValue:@"AppStore/1.2 (Macintosh; OS X 27.2.1; 26B131) AppleWebKit/2625.2.8.11.9 AMS/1 (dt:1)"
+            forHTTPHeaderField:@"User-Agent"];
+        if (headerValueCI(reqHdrs, @"X-Apple-Product-Type")) {
+          [mreq setValue:@"MacBookPro16,1" forHTTPHeaderField:@"X-Apple-Product-Type"];
+        }
+      }
     }
   }
 

@@ -801,6 +801,11 @@ var duoCodePatches = []codePatch{
 		words: []uint32{0x14000004}},
 	// PencilKit +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]: return nil when device is nil.
 	{addr: 0x1CA1D8D0C, keepWithGPU: true, expect: []uint32{0xD503201F}, words: []uint32{cbz64(0x1CA1D8D0C, 1, 0x1CA210820)}},
+	// QuartzCore CASecureIndicatorLayer: skip +[NSException raise:format:] ("Invalid indicator
+	// name") when ExclaveOS SILManagerAssets is absent so it falls through to the existing
+	// mov w0, #-1 sentinel path instead of aborting SpringBoard on iPhone Duo.
+	{addr: 0x1843E43F8, keepWithGPU: true, sum: "8da6186206955c8cccab76d3460fa50a6e27dfd28a93c384b3ce2785c8b0e30e",
+		words: []uint32{0xD503201F}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1355,7 +1360,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-9\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: PathRasterizer rotated surface size & disable rotated Metal render targets
+	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: PathRasterizer rotated surface size & disable rotated Metal render targets; 10: Duo CASecureIndicatorLayer fallback without ExclaveOS SILManagerAssets
 )
 
 func refreshCachePatches(root string) error {

@@ -2638,6 +2638,12 @@ static IMP gOrigAMSAnisetteHeadersInternal = NULL;
 static BOOL gHookedAMSMescal = NO;
 static IMP gOrigAMSMescalSignData = NULL;
 static IMP gOrigAMSMescalSignReq = NULL;
+static IMP gOrigAMSMescalSignDataProm = NULL;
+static IMP gOrigAMSMescalSessionSign = NULL;
+static IMP gOrigAMSMescalSessionSignErr = NULL;
+static IMP gOrigAMSMescalSessionPrime = NULL;
+static IMP gOrigAMSMescalSessionPrimeErr = NULL;
+static IMP gOrigAMSMescalSessionVerify = NULL;
 
 static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger type) {
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
@@ -2731,6 +2737,28 @@ static NSData *requestRemoteMescalSignature(NSData *payload, NSInteger type, NSS
   return nil;
 }
 
+static NSInteger mescalSessionType(id session) {
+  if (!session) return 1;
+  @try {
+    id v = [session valueForKey:@"mescalType"];
+    if ([v isKindOfClass:[NSNumber class]]) {
+      NSInteger t = [(NSNumber *)v integerValue];
+      if (t > 0) return t;
+    }
+  } @catch (NSException *ignored) {
+  }
+  return 1;
+}
+
+static id amsPromiseWithResult(id value) {
+  Class promCls = NSClassFromString(@"AMSPromise");
+  SEL pSel = @selector(promiseWithResult:);
+  if (promCls && [promCls respondsToSelector:pSel]) {
+    return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, value);
+  }
+  return nil;
+}
+
 static NSData *hooked_amsMescalSignData(id self, SEL _cmd, NSData *data, NSInteger type, id bag, NSError **error) {
   NSData *sig = requestRemoteMescalSignature(data, type, nil);
   if (sig.length > 0) return sig;
@@ -2741,12 +2769,77 @@ static NSData *hooked_amsMescalSignData(id self, SEL _cmd, NSData *data, NSInteg
   return nil;
 }
 
+static id hooked_amsMescalSignDataProm(id self, SEL _cmd, NSData *data, NSInteger type, id bag) {
+  NSData *sig = requestRemoteMescalSignature(data, type, nil);
+  if (sig.length > 0) {
+    id p = amsPromiseWithResult(sig);
+    if (p) return p;
+  }
+  if (gOrigAMSMescalSignDataProm) {
+    return ((id (*)(id, SEL, id, NSInteger, id))gOrigAMSMescalSignDataProm)(self, _cmd, data, type, bag);
+  }
+  return nil;
+}
+
 static NSData *hooked_amsMescalSignReq(id self, SEL _cmd, NSURLRequest *req, NSInteger type, id bag, NSError **error) {
   NSData *sig = requestRemoteMescalSignature(req.HTTPBody, type, safeURLString(req.URL));
   if (sig.length > 0) return sig;
   if (gOrigAMSMescalSignReq) {
     return ((NSData *(*)(id, SEL, id, NSInteger, id, NSError **))gOrigAMSMescalSignReq)(
         self, _cmd, req, type, bag, error);
+  }
+  return nil;
+}
+
+static id hooked_amsMescalSessionSign(id self, SEL _cmd, NSData *data, id bag) {
+  NSData *sig = requestRemoteMescalSignature(data, mescalSessionType(self), nil);
+  if (sig.length > 0) {
+    id p = amsPromiseWithResult(sig);
+    if (p) return p;
+  }
+  if (gOrigAMSMescalSessionSign) {
+    return ((id (*)(id, SEL, id, id))gOrigAMSMescalSessionSign)(self, _cmd, data, bag);
+  }
+  return nil;
+}
+
+static NSData *hooked_amsMescalSessionSignErr(id self, SEL _cmd, NSData *data, id bag, NSError **error) {
+  NSData *sig = requestRemoteMescalSignature(data, mescalSessionType(self), nil);
+  if (sig.length > 0) return sig;
+  if (gOrigAMSMescalSessionSignErr) {
+    return ((NSData *(*)(id, SEL, id, id, NSError **))gOrigAMSMescalSessionSignErr)(self, _cmd, data, bag, error);
+  }
+  return nil;
+}
+
+static id hooked_amsMescalSessionPrime(id self, SEL _cmd, NSData *data, id bag) {
+  NSData *sig = requestRemoteMescalSignature(data, 2, nil);
+  if (sig.length > 0) {
+    id p = amsPromiseWithResult(sig);
+    if (p) return p;
+  }
+  if (gOrigAMSMescalSessionPrime) {
+    return ((id (*)(id, SEL, id, id))gOrigAMSMescalSessionPrime)(self, _cmd, data, bag);
+  }
+  return nil;
+}
+
+static NSData *hooked_amsMescalSessionPrimeErr(id self, SEL _cmd, NSData *data, id bag, NSError **error) {
+  NSData *sig = requestRemoteMescalSignature(data, 2, nil);
+  if (sig.length > 0) return sig;
+  if (gOrigAMSMescalSessionPrimeErr) {
+    return ((NSData *(*)(id, SEL, id, id, NSError **))gOrigAMSMescalSessionPrimeErr)(self, _cmd, data, bag, error);
+  }
+  return nil;
+}
+
+static id hooked_amsMescalSessionVerify(id self, SEL _cmd, NSData *data, NSData *sig, id bag) {
+  if (gMescalURL.length > 0) {
+    id p = amsPromiseWithResult(@YES);
+    if (p) return p;
+  }
+  if (gOrigAMSMescalSessionVerify) {
+    return ((id (*)(id, SEL, id, id, id))gOrigAMSMescalSessionVerify)(self, _cmd, data, sig, bag);
   }
   return nil;
 }
@@ -2772,21 +2865,43 @@ static void installAMSHooksIfPresent(void) {
     }
   }
   Class amsMescal = NSClassFromString(@"AMSMescal");
-  if (amsMescal) {
+  Class amsSession = NSClassFromString(@"AMSMescalSession");
+  if (amsMescal || amsSession) {
     [gLock lock];
     BOOL doneM = gHookedAMSMescal;
     if (!doneM) gHookedAMSMescal = YES;
     [gLock unlock];
     if (!doneM) {
-      Method md = class_getClassMethod(amsMescal, NSSelectorFromString(@"signatureFromData:type:bag:error:"));
-      if (md) {
-        gOrigAMSMescalSignData = method_setImplementation(md, (IMP)hooked_amsMescalSignData);
-        alog(@"hooked +[AMSMescal signatureFromData:type:bag:error:] (relay=%d)", (int)(gMescalURL.length > 0));
+      if (amsMescal) {
+        Method md = class_getClassMethod(amsMescal, NSSelectorFromString(@"signatureFromData:type:bag:error:"));
+        if (md) {
+          gOrigAMSMescalSignData = method_setImplementation(md, (IMP)hooked_amsMescalSignData);
+        }
+        Method mdp = class_getClassMethod(amsMescal, NSSelectorFromString(@"signaturePromiseFromData:type:bag:"));
+        if (mdp) {
+          gOrigAMSMescalSignDataProm = method_setImplementation(mdp, (IMP)hooked_amsMescalSignDataProm);
+        }
+        Method mr = class_getClassMethod(amsMescal, NSSelectorFromString(@"signatureUsingRequest:type:bag:error:"));
+        if (mr) {
+          gOrigAMSMescalSignReq = method_setImplementation(mr, (IMP)hooked_amsMescalSignReq);
+        }
+        alog(@"hooked AMSMescal (sync=%d prom=%d req=%d relay=%d)",
+             (int)(md != NULL), (int)(mdp != NULL), (int)(mr != NULL), (int)(gMescalURL.length > 0));
       }
-      Method mr = class_getClassMethod(amsMescal, NSSelectorFromString(@"signatureUsingRequest:type:bag:error:"));
-      if (mr) {
-        gOrigAMSMescalSignReq = method_setImplementation(mr, (IMP)hooked_amsMescalSignReq);
-        alog(@"hooked +[AMSMescal signatureUsingRequest:type:bag:error:] (relay=%d)", (int)(gMescalURL.length > 0));
+      if (amsSession) {
+        Method s1 = class_getInstanceMethod(amsSession, NSSelectorFromString(@"signData:bag:"));
+        if (s1) gOrigAMSMescalSessionSign = method_setImplementation(s1, (IMP)hooked_amsMescalSessionSign);
+        Method s2 = class_getInstanceMethod(amsSession, NSSelectorFromString(@"signData:bag:error:"));
+        if (s2) gOrigAMSMescalSessionSignErr = method_setImplementation(s2, (IMP)hooked_amsMescalSessionSignErr);
+        Method p1 = class_getInstanceMethod(amsSession, NSSelectorFromString(@"primeSignatureForData:bag:"));
+        if (p1) gOrigAMSMescalSessionPrime = method_setImplementation(p1, (IMP)hooked_amsMescalSessionPrime);
+        Method p2 = class_getInstanceMethod(amsSession, NSSelectorFromString(@"primeSignatureForData:bag:error:"));
+        if (p2) gOrigAMSMescalSessionPrimeErr = method_setImplementation(p2, (IMP)hooked_amsMescalSessionPrimeErr);
+        Method v1 = class_getInstanceMethod(amsSession, NSSelectorFromString(@"verifyData:withSignature:bag:"));
+        if (v1) gOrigAMSMescalSessionVerify = method_setImplementation(v1, (IMP)hooked_amsMescalSessionVerify);
+        alog(@"hooked AMSMescalSession (sign=%d signErr=%d prime=%d verify=%d relay=%d)",
+             (int)(s1 != NULL), (int)(s2 != NULL), (int)(p1 != NULL), (int)(v1 != NULL),
+             (int)(gMescalURL.length > 0));
       }
     }
   }

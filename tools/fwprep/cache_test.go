@@ -54,6 +54,8 @@ var pauthCases = []struct {
 	{"autiasppc #-0x10", 0xF380009F, insnNop},
 	{"retabsppc #-0x58", 0x552002DF, 0xD65F03C0},
 	{"retaasppc #-0x20", 0x5500011F, 0xD65F03C0},
+	{"retabsppcr x16", 0xD65F0FF0, 0xD65F03C0},
+	{"retaasppcr x16", 0xD65F0BF0, 0xD65F03C0},
 	{"addpt x9, x8, x11, lsl #2 -> add uxtx", 0x9A0B2909, 0x8B2B6909},
 	{"addpt x25, x24, x9, lsl #5 -> add lsl", 0x9A093719, 0x8B091719},
 	{"addpt sp, sp, x0, lsl #5 -> left for software", 0x9A0037FF, 0},
@@ -645,7 +647,7 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
 			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
 		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8} {
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {
 				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)

@@ -43,7 +43,7 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
         (w & 0xfffffbe0u) == 0xdac193e0u)                       // AUTIASPPCR, AUTIBSPPCR Xm
       return 0xd503201fu;
     if ((w & 0xffc0001fu) == 0x5500001fu ||                     // RETAASPPC, RETABSPPC #imm
-        (w & 0xfffffbe0u) == 0xd75f0be0u)                       // RETAASPPCR, RETABSPPCR Xm
+        ((w & 0xfffffbe0u) == 0xd65f0be0u && (w & 31u) != 31u)) // RETAASPPCR, RETABSPPCR Xm
       return 0xd65f03c0u;
   }
   if (lacks.cpa) {

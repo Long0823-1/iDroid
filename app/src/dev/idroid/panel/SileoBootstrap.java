@@ -21,148 +21,80 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Set;
-import java.util.zip.GZIPInputStream;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * Opt-in Procursus rootless bootstrap and Sileo runtime management under {@code private/var/jb},
  * isolated from Android framework APIs so host unit tests can exercise extraction, upgrade
- * preservation, virtual package repair, and resumable tweak-directory migration directly.
+ * preservation and virtual package repair directly. Neither is part of iDroid or of its APK:
+ * SileoDownload fetches them from their projects when the user turns the setting on.
  */
 final class SileoBootstrap {
-    static final String ENABLED = "sileo_enabled";
-    static final String TWEAKS_ENABLED = "tweaks_enabled";
-    static final String ASSET_ENTRY = "assets/sileo/jb.tar.gz";
-    static final String EXTRACTING_MARKER = ".idroid_extracting";
-    static final String ACTIVE_MARKER = "private/var/idroid/sileo-enabled";
+    static final String ENABLED = "sileo_enabled_";
+    static final String TWEAKS_ENABLED = "tweaks_enabled_";
+
+    /**
+     * Where the first installation comes from: the tar archive of what goes under
+     * {@code private/var/jb}, made by {@code fwprep sileo tar} of the files SileoDownload
+     * fetched. Its {@code close} fails for an archive that was not written whole.
+     */
+    interface Archive {
+        InputStream open() throws IOException;
+    }
 
     interface ModeSetter {
         void setMode(File f, int mode, boolean directory) throws IOException;
     }
 
-    interface CleanupObserver {
-        void beforeDelete(File target) throws IOException;
-    }
-
     private SileoBootstrap() { }
 
-    /**
-     * Whether a completed Procursus rootless bootstrap exists in {@code root}. Returns false if a
-     * first-time extraction was interrupted before completion ({@link #EXTRACTING_MARKER} present).
-     */
+    private static File pending(File root) {
+        return new File(root.getParentFile(), ".sileo-installing");
+    }
+
     static boolean isInstalled(File root) {
         File jb = new File(root, "private/var/jb");
-        if (new File(jb, EXTRACTING_MARKER).exists()) return false;
+        if (Files.exists(pending(root).toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
         return new File(jb, "Library/dpkg/status").isFile()
                 || new File(jb, ".installed_dopamine").isFile();
     }
 
-    /** Whether Sileo is active for the current boot of {@code root}. */
-    static boolean isActiveForBoot(File root) {
-        return new File(root, ACTIVE_MARKER).isFile();
-    }
-
-    static void installOrRefresh(File apkArchive, File root, boolean enabled) throws IOException {
-        installOrRefresh(apkArchive, root, enabled, SileoBootstrap::setPosixMode);
+    static void installOrRefresh(Archive archive, File root, boolean enabled) throws IOException {
+        installOrRefresh(archive, root, enabled, SileoBootstrap::setPosixMode);
     }
 
     /**
-     * Installs the bundled rootless bootstrap on first opt-in, or refreshes only iDroid's
-     * managed runtime shims when {@code private/var/jb} is already initialized so user-removed
-     * packages, repositories, and even an uninstalled Sileo.app are never restored on upgrade.
+     * Installs the downloaded rootless bootstrap on first opt-in ({@code archive}, null when
+     * nothing is downloaded), or refreshes only iDroid's managed runtime shims when
+     * {@code private/var/jb} is already initialized so user-removed packages, repositories,
+     * and even an uninstalled Sileo.app are never restored on upgrade.
      */
-    static void installOrRefresh(File apkArchive, File root, boolean enabled, ModeSetter modes)
+    static void installOrRefresh(Archive archive, File root, boolean enabled, ModeSetter modes)
             throws IOException {
-        File active = new File(root, ACTIVE_MARKER);
-        if (!enabled) {
-            Files.deleteIfExists(active.toPath());
-            Path binSh = new File(root, "bin/sh").toPath();
-            if (Files.isSymbolicLink(binSh)
-                    && Paths.get("/var/jb/bin/sh").equals(Files.readSymbolicLink(binSh))) {
-                Files.deleteIfExists(binSh);
-            }
-            return;
-        }
+        if (!enabled) return;
         File jb = new File(root, "private/var/jb");
-        File extracting = new File(jb, EXTRACTING_MARKER);
-        File stamp = new File(root, "System/Library/Caches/idroid/.sileo-stamp");
         boolean initialized = isInstalled(root);
 
-        if (apkArchive != null && apkArchive.isFile()) {
-            try (ZipFile apk = new ZipFile(apkArchive)) {
-                ZipEntry entry = apk.getEntry(ASSET_ENTRY);
-                if (entry != null) {
-                    String want = entry.getCrc() + ":" + entry.getSize() + "\n";
-                    if (!initialized) {
-                        if (!jb.isDirectory() && !jb.mkdirs()) {
-                            throw new IOException("cannot create " + jb);
-                        }
-                        modes.setMode(jb, 0755, true);
-                        if (!extracting.isFile()) {
-                            Files.deleteIfExists(extracting.toPath());
-                            try (OutputStream mOut = new FileOutputStream(extracting)) {
-                                mOut.write("1\n".getBytes(StandardCharsets.UTF_8));
-                            }
-                            modes.setMode(extracting, 0644, false);
-                        }
-                        // Keep EXTRACTING_MARKER continuously present while cleaning any partial
-                        // installation so an interrupted retry cleanup can never leave dpkg/status
-                        // or .installed_dopamine behind without the incomplete-install marker.
-                        cleanPartialInstall(jb, null);
-                        try (InputStream raw = apk.getInputStream(entry);
-                             GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
-                            extractTar(gz, jb, modes);
-                        }
-                        Files.deleteIfExists(extracting.toPath());
-                    } else {
-                        repairStrippedSileoBinary(apk, entry, jb, modes);
-                    }
-                    writeStampIfChanged(stamp, want);
-                } else if (!initialized) {
-                    Files.deleteIfExists(active.toPath());
-                    return;
-                }
+        if (!initialized) {
+            if (archive == null) return;
+            if (!jb.isDirectory() && !jb.mkdirs()) {
+                throw new IOException("cannot create " + jb);
             }
-        } else if (!initialized) {
-            Files.deleteIfExists(active.toPath());
-            return;
+            // An archive can contain dpkg/status long before the last entry.
+            // Mark only first extraction. Never replay it on an existing install.
+            File installing = pending(root);
+            Files.createDirectories(installing.getParentFile().toPath());
+            if (!installing.isFile()) Files.createFile(installing.toPath());
+            modes.setMode(jb, 0755, true);
+            try (InputStream in = new BufferedInputStream(archive.open(), 65536)) {
+                extractTar(in, jb, modes);
+                // Read to the end, so that closing tells whether the archive was whole.
+                byte[] tail = new byte[8192];
+                while (in.read(tail) != -1) { }
+            }
         }
 
         refreshManagedRuntime(root, jb, modes);
-        writeStampIfChanged(active, "1\n");
-        modes.setMode(active, 0644, false);
-    }
-
-    static void cleanPartialInstall(File jb, CleanupObserver observer) throws IOException {
-        cleanChildren(jb, EXTRACTING_MARKER, observer);
-    }
-
-    private static void cleanChildren(File dir, String keepName, CleanupObserver observer)
-            throws IOException {
-        File[] kids = dir.listFiles();
-        if (kids == null) return;
-        for (File k : kids) {
-            if (keepName != null && keepName.equals(k.getName())) continue;
-            Path p = k.toPath();
-            if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                cleanChildren(k, null, observer);
-            }
-            if (observer != null) observer.beforeDelete(k);
-            Files.deleteIfExists(p);
-        }
-    }
-
-    private static void writeStampIfChanged(File stamp, String want) throws IOException {
-        if (stamp.isFile()) {
-            String have = new String(readAll(stamp), StandardCharsets.UTF_8);
-            if (want.equals(have)) return;
-        }
-        File parent = stamp.getParentFile();
-        if (parent != null && !parent.isDirectory()) parent.mkdirs();
-        try (OutputStream out = new FileOutputStream(stamp)) {
-            out.write(want.getBytes(StandardCharsets.UTF_8));
-        }
+        if (!initialized) Files.delete(pending(root).toPath());
     }
 
     static void refreshManagedRuntime(File root, File jb, ModeSetter modes) throws IOException {
@@ -230,8 +162,6 @@ final class SileoBootstrap {
             if (jbSileo.isDirectory()) {
                 writeWrapper(new File(jbSileo, "giveMeRoot"), clientBytes, modes);
             }
-            // Managed Sileo containers are refreshed by guest-side jb_sync after verifying
-            // JB ownership markers, preserving user-installed Sileo IPAs untouched.
         }
 
         if (new File(jb, "bin/sh").exists()) {
@@ -390,7 +320,8 @@ final class SileoBootstrap {
         byte[] buf = new byte[65536];
         String nextPath = null;
         String nextLink = null;
-        while (readFully(in, hdr)) {
+        for (;;) {
+            if (!readFully(in, hdr)) throw new EOFException("missing tar terminator");
             if (allZero(hdr)) break;
             String name = tarString(hdr, 0, 100);
             String prefix = tarString(hdr, 345, 155);
@@ -406,7 +337,7 @@ final class SileoBootstrap {
                 continue;
             }
             if (type == 'x' || type == 'g') {
-                String pax = readTarText(in, size);
+                byte[] pax = readMetadata(in, size);
                 if (type == 'x') {
                     String[] parsed = parsePax(pax);
                     if (parsed[0] != null) nextPath = parsed[0];
@@ -495,171 +426,6 @@ final class SileoBootstrap {
         }
     }
 
-    /**
-     * Repairs a managed rootless {@code Sileo.app/Sileo} binary whose embedded entitlements
-     * (specifically {@code com.apple.private.security.no-sandbox}) were stripped by an earlier
-     * macOS build of {@code scripts/build-sileo.sh}. Only replaces the executable when its
-     * Mach-O {@code LC_UUID} matches the bundled executable, leaving user-upgraded or
-     * independently built Sileo binaries untouched. Container copies are left to guest-side
-     * {@code jb_sync}, which checks JB ownership markers before syncing from the repaired
-     * rootless source and preserves user-installed Sileo IPAs.
-     */
-    private static void repairStrippedSileoBinary(ZipFile apk, ZipEntry entry, File jb,
-            ModeSetter modes) throws IOException {
-        File jbSileoBin = new File(jb, "Applications/Sileo.app/Sileo");
-        if (!jbSileoBin.isFile() || Files.isSymbolicLink(jbSileoBin.toPath())) return;
-        byte[] current = readAll(jbSileoBin);
-        if (hasNoSandboxEntitlement(current)) return;
-        byte[] currentUuid = readMachOUuid(current);
-        if (currentUuid == null) return;
-        byte[] good;
-        try (InputStream raw = apk.getInputStream(entry);
-             GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
-            good = readTarEntry(gz, "Applications/Sileo.app/Sileo");
-        }
-        if (good == null || !hasNoSandboxEntitlement(good)) return;
-        byte[] goodUuid = readMachOUuid(good);
-        if (goodUuid == null || !Arrays.equals(currentUuid, goodUuid)) return;
-        writeWrapper(jbSileoBin, good, modes);
-        jbSileoBin.setLastModified(System.currentTimeMillis());
-    }
-
-    static byte[] readMachOUuid(byte[] data) {
-        if (data == null || data.length < 32) return null;
-        int sliceOff = 0;
-        int sliceLen = data.length;
-        int magicBe = readBe32(data, 0);
-        if (magicBe == 0xcafebabe) { // FAT_MAGIC
-            int nfat = readBe32(data, 4);
-            if (nfat <= 0 || nfat > 32 || 8L + (long) nfat * 20L > data.length) return null;
-            int pickedOff = -1;
-            int pickedSize = 0;
-            for (int i = 0; i < nfat; i++) {
-                int entryOff = 8 + i * 20;
-                int cpuType = readBe32(data, entryOff);
-                int off = readBe32(data, entryOff + 8);
-                int size = readBe32(data, entryOff + 12);
-                if (off < 0 || size < 32 || (long) off + (long) size > data.length) continue;
-                if (cpuType == 0x0100000c) { // CPU_TYPE_ARM64
-                    pickedOff = off;
-                    pickedSize = size;
-                    break;
-                }
-                if (pickedOff < 0) {
-                    pickedOff = off;
-                    pickedSize = size;
-                }
-            }
-            if (pickedOff < 0) return null;
-            sliceOff = pickedOff;
-            sliceLen = pickedSize;
-        }
-        if (sliceLen < 32) return null;
-        int magicLe = readLe32(data, sliceOff);
-        if (magicLe != 0xfeedfacf) return null; // MH_MAGIC_64 (little-endian arm64)
-        int ncmds = readLe32(data, sliceOff + 16);
-        int sizeofcmds = readLe32(data, sliceOff + 20);
-        if (ncmds <= 0 || sizeofcmds <= 0) return null;
-        long cmdsEnd = (long) sliceOff + 32L + (long) sizeofcmds;
-        if (cmdsEnd > (long) sliceOff + (long) sliceLen) return null;
-        long pos = (long) sliceOff + 32L;
-        for (int i = 0; i < ncmds && pos + 8 <= cmdsEnd; i++) {
-            int p = (int) pos;
-            int cmd = readLe32(data, p);
-            int cmdsize = readLe32(data, p + 4);
-            if (cmdsize < 8 || pos + (long) cmdsize > cmdsEnd) return null;
-            if (cmd == 0x0000001b && cmdsize >= 24) { // LC_UUID
-                return Arrays.copyOfRange(data, p + 8, p + 24);
-            }
-            pos += cmdsize;
-        }
-        return null;
-    }
-
-    private static int readLe32(byte[] data, int off) {
-        return (data[off] & 0xff)
-                | ((data[off + 1] & 0xff) << 8)
-                | ((data[off + 2] & 0xff) << 16)
-                | ((data[off + 3] & 0xff) << 24);
-    }
-
-    private static int readBe32(byte[] data, int off) {
-        return ((data[off] & 0xff) << 24)
-                | ((data[off + 1] & 0xff) << 16)
-                | ((data[off + 2] & 0xff) << 8)
-                | (data[off + 3] & 0xff);
-    }
-
-    static boolean hasNoSandboxEntitlement(byte[] data) {
-        if (data == null || data.length == 0) return false;
-        byte[] key = "<key>com.apple.private.security.no-sandbox</key>".getBytes(StandardCharsets.US_ASCII);
-        byte[] trueTag = "<true/>".getBytes(StandardCharsets.US_ASCII);
-        int limit = data.length - key.length;
-        for (int i = 0; i <= limit; i++) {
-            int j = 0;
-            while (j < key.length && data[i + j] == key[j]) j++;
-            if (j != key.length) continue;
-            int p = i + key.length;
-            while (p < data.length) {
-                byte b = data[p];
-                if (b == ' ' || b == '\n' || b == '\r' || b == '\t') p++;
-                else break;
-            }
-            if (p + trueTag.length <= data.length) {
-                int k = 0;
-                while (k < trueTag.length && data[p + k] == trueTag[k]) k++;
-                if (k == trueTag.length) return true;
-            }
-        }
-        return false;
-    }
-
-    private static byte[] readTarEntry(InputStream in, String wantPath) throws IOException {
-        byte[] hdr = new byte[512];
-        byte[] buf = new byte[65536];
-        String nextPath = null;
-        while (readFully(in, hdr)) {
-            if (allZero(hdr)) break;
-            String name = tarString(hdr, 0, 100);
-            String prefix = tarString(hdr, 345, 155);
-            if (!prefix.isEmpty()) name = prefix + "/" + name;
-            long size = tarOctal(hdr, 124, 12);
-            byte type = hdr[156];
-            if (type == 'L') {
-                nextPath = readTarText(in, size);
-                continue;
-            }
-            if (type == 'K') {
-                readTarText(in, size);
-                continue;
-            }
-            if (type == 'x' || type == 'g') {
-                String pax = readTarText(in, size);
-                if (type == 'x') {
-                    String[] parsed = parsePax(pax);
-                    if (parsed[0] != null) nextPath = parsed[0];
-                }
-                continue;
-            }
-            if (nextPath != null) { name = nextPath; nextPath = null; }
-            while (name.startsWith("./")) name = name.substring(2);
-            while (name.startsWith("/")) name = name.substring(1);
-            if ((type == '0' || type == 0) && wantPath.equals(name)) {
-                if (size < 0 || size > 64L * 1024L * 1024L) return null;
-                byte[] out = new byte[(int) size];
-                int off = 0;
-                while (off < out.length) {
-                    int n = in.read(out, off, Math.min(buf.length, out.length - off));
-                    if (n < 0) throw new EOFException("truncated tar entry " + name);
-                    off += n;
-                }
-                return out;
-            }
-            skipTarPayload(in, size);
-        }
-        return null;
-    }
-
     static void setPosixMode(File f, int mode, boolean directory) throws IOException {
         int host = (mode & 0777) | (directory ? 0700 : 0600);
         Set<PosixFilePermission> perms = EnumSet.noneOf(PosixFilePermission.class);
@@ -712,32 +478,35 @@ final class SileoBootstrap {
         return v;
     }
 
-    private static String readTarText(InputStream in, long size) throws IOException {
-        byte[] data = new byte[(int) Math.min(size, 65536)];
+    private static byte[] readMetadata(InputStream in, long size) throws IOException {
+        if (size < 0 || size > 65536) throw new IOException("invalid tar metadata size");
+        byte[] data = new byte[(int) size];
         if (data.length > 0 && !readFully(in, data)) throw new EOFException("truncated tar metadata");
-        if (size > data.length) skipExact(in, size - data.length);
         long pad = (512 - (size % 512)) % 512;
         skipExact(in, pad);
+        return data;
+    }
+
+    private static String readTarText(InputStream in, long size) throws IOException {
+        byte[] data = readMetadata(in, size);
         int end = data.length;
         while (end > 0 && (data[end - 1] == 0 || data[end - 1] == '\n')) end--;
         return new String(data, 0, end, StandardCharsets.UTF_8);
     }
 
-    private static String[] parsePax(String pax) {
+    // Length includes its decimal prefix and the newline, in bytes even for UTF-8.
+    private static String[] parsePax(byte[] pax) throws IOException {
         String path = null, link = null;
-        int i = 0, n = pax.length();
+        int i = 0, n = pax.length;
         while (i < n) {
-            int sp = pax.indexOf(' ', i);
-            if (sp < 0) break;
-            int len;
-            try {
-                len = Integer.parseInt(pax.substring(i, sp));
-            } catch (NumberFormatException e) {
-                break;
+            int sp = i, len = 0;
+            while (sp < n && pax[sp] >= '0' && pax[sp] <= '9') {
+                len = len * 10 + pax[sp++] - '0';
+                if (len > n - i) throw new IOException("oversized PAX record");
             }
-            if (len <= 0 || i + len > n) break;
-            String rec = pax.substring(sp + 1, i + len);
-            if (rec.endsWith("\n")) rec = rec.substring(0, rec.length() - 1);
+            if (len <= sp - i + 2 || pax[sp] != ' ' || pax[i + len - 1] != '\n')
+                throw new IOException("invalid PAX record");
+            String rec = new String(pax, sp + 1, i + len - sp - 2, StandardCharsets.UTF_8);
             int eq = rec.indexOf('=');
             if (eq > 0) {
                 String k = rec.substring(0, eq), v = rec.substring(eq + 1);

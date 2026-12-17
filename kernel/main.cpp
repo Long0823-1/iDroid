@@ -22,6 +22,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -51,8 +52,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -136,6 +137,7 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
@@ -187,17 +189,15 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
-    else if (!strcmp(argv[i], "--tweaks")) {
-      sileo_enabled = true;
-      proc::set_tweaks_enabled(true);
-    }
+    else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  proc::g_sileo_enabled = sileo_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
   if (sileo_enabled) {
-    proc::set_sileo_enabled(true);
     envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
   }
   envs[nenv] = nullptr;
@@ -285,6 +285,8 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  trap::init_status_lock();  // serialize file status flag updates across guest processes
+  hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report

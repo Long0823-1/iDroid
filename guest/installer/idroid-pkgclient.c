@@ -73,7 +73,6 @@ static int is_direct_reboot_helper(const char *self_real) {
   return strcmp(self_real, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/ldrestart") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/launchctl") == 0 ||
-         strcmp(self_real, "/private/var/jb/usr/bin/uicache") == 0 ||
          strcmp(self_real, "/private/var/jb/sbin/reboot") == 0;
 }
 
@@ -87,11 +86,10 @@ static void kill_userspace_as_root(void) {
   size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
   static const char *const kTargets[] = {
       "/Applications/Preferences.app/Preferences",
-      "/usr/libexec/backboardd",
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
       "Sileo",
   };
-  for (size_t t = 0; t < 4; ++t) {
+  for (size_t t = 0; t < 3; ++t) {
     for (size_t i = 0; i < n; ++i) {
       if (pids[i] <= 1) continue;
       char p[4096];
@@ -109,11 +107,6 @@ static void kill_userspace_as_root(void) {
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {
   const char *base = strrchr(self_real, '/');
   base = base ? base + 1 : self_real;
-  if (strcmp(base, "uicache") == 0) {
-    // When invoked by a root dpkg postinst script, idroid-installd registers /var/jb/Applications
-    // on SpringBoard startup / next uicache; return 0 cleanly instead of running Procursus uicache.
-    return 0;
-  }
   if (strcmp(base, "launchctl") == 0) {
     if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
       kill_userspace_as_root();

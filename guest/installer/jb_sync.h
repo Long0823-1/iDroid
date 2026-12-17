@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synchronizes rootless /private/var/jb/Applications/*.app bundles into containermanagerd
-// bundle containers and LaunchServices, with atomic staging, code-signing verification,
-// container ownership tracking, and rollback recovery on registration failure.
-// Included by idroid-installd.m and tests/guest/installtxn.m.
+// bundle containers and LaunchServices, with atomic staging, code-signing verification, and
+// rollback on registration failure. Included by idroid-installd.m and tests/guest/installtxn.m.
 #ifndef IDROID_JB_SYNC_H
 #define IDROID_JB_SYNC_H
 
@@ -18,53 +17,19 @@ typedef NSURL* (^JBContainerLookup)(NSString* bundleID, NSError** err);
 typedef enum AdhocSignResult (^JBSignBinary)(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache);
 typedef BOOL (^JBIsInstalled)(NSString* bundleID, NSString* expectedPath, NSDictionary* info);
 
-static NSString* const kJBSyncMarker = @".idroid-jb-synced";
-static NSString* const kJBCommitMarker = @".idroid-jb-committed";
-
-static inline BOOL writeJBSyncMarker(NSString* appDir, NSString* bundleID) {
-  if (!appDir.length || !bundleID.length) return NO;
-  NSString* marker = [appDir stringByAppendingPathComponent:kJBSyncMarker];
-  NSData* payload = [[bundleID stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-  if (!payload || ![payload writeToFile:marker atomically:YES]) return NO;
-  chmod(marker.fileSystemRepresentation, 0644);
-  return YES;
-}
-
-static inline BOOL hasJBSyncMarker(NSString* appDir, NSString* expectedBundleID) {
-  NSString* marker = [appDir stringByAppendingPathComponent:kJBSyncMarker];
-  if (!regularMarker(marker)) return NO;
-  if (!expectedBundleID.length) return YES;
-  NSString* raw = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
-  NSString* trimmed = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-  return !trimmed.length || [trimmed isEqualToString:expectedBundleID];
-}
-
-static inline BOOL writeJBCommitMarker(NSString* appDir) {
-  if (!appDir.length) return NO;
-  NSString* marker = [appDir stringByAppendingPathComponent:kJBCommitMarker];
-  if (![[NSData data] writeToFile:marker atomically:YES]) return NO;
-  chmod(marker.fileSystemRepresentation, 0644);
-  return YES;
-}
-
-static inline BOOL hasJBCommitMarker(NSString* appDir) {
-  return appDir.length > 0 && regularMarker([appDir stringByAppendingPathComponent:kJBCommitMarker]);
-}
-
-// Retires any rootless tracking record for bundleID once a user-installed IPA takes ownership
-// of the MCM bundle container so disabling or re-enabling Sileo never deletes, unregisters, or
-// reclaims the IPA.
-static inline void retireTrackedJBApp(NSString* trackingPlistPath, NSString* bundleID) {
-  if (!trackingPlistPath.length || !bundleID.length) return;
-  NSDictionary* raw = installDictionary(trackingPlistPath);
-  if (![raw isKindOfClass:NSDictionary.class] || !raw[bundleID]) return;
-  NSMutableDictionary* updated = [raw mutableCopy];
-  [updated removeObjectForKey:bundleID];
-  NSData* out = [NSPropertyListSerialization dataWithPropertyList:updated
-                                                           format:NSPropertyListBinaryFormat_v1_0
-                                                          options:0
-                                                            error:nil];
-  if (out) [out writeToFile:trackingPlistPath atomically:YES];
+// The installer lock covers both this check and the swap. A disabled bootstrap
+// retains ownership until a package removal has been reconciled.
+static inline NSString* replaceIPA(NSString* tracking, NSString* entry, NSString* dir,
+                                   NSString* ident, NSString* next, BOOL registered,
+                                   NSDictionary* info, RegisterBundle rebuild, ReportInstall report) {
+  if (!absent(tracking)) {
+    NSDictionary* owners = installDictionary(tracking);
+    if (![owners isKindOfClass:NSDictionary.class])
+      return @"Cannot check Sileo package ownership. Retry after restarting the guest.";
+    if (owners[ident])
+      return @"Sileo manages this app. Remove it in Sileo before installing the IPA.";
+  }
+  return replaceInstall(entry, dir, ident, next, registered, info, rebuild, report);
 }
 
 // Atomically installs the peer-authenticated idroid-pkgclient binary at dstPath, sets mode 0755,
@@ -103,18 +68,15 @@ static inline BOOL installPkgClientBinaryAt(NSString* dstPath, NSString* clientS
 }
 
 static inline void extractTrackedJBEntry(id raw, NSString* jbAppsDir, NSString** outContainer,
-                                         NSString** outSource, NSString** outApp, BOOL* outMarked) {
+                                         NSString** outSource, NSString** outApp) {
   *outContainer = nil;
   *outSource = nil;
   *outApp = nil;
-  if (outMarked) *outMarked = NO;
   if ([raw isKindOfClass:NSDictionary.class]) {
     NSDictionary* d = (NSDictionary*)raw;
     if ([d[@"container"] isKindOfClass:NSString.class]) *outContainer = d[@"container"];
     if ([d[@"source"] isKindOfClass:NSString.class]) *outSource = d[@"source"];
     if ([d[@"app"] isKindOfClass:NSString.class]) *outApp = d[@"app"];
-    if (outMarked && [d[@"jb_owned"] respondsToSelector:@selector(boolValue)])
-      *outMarked = [d[@"jb_owned"] boolValue];
     if (!(*outSource).length && (*outApp).length && jbAppsDir.length)
       *outSource = [jbAppsDir stringByAppendingPathComponent:*outApp];
   } else if ([raw isKindOfClass:NSString.class]) {
@@ -122,140 +84,123 @@ static inline void extractTrackedJBEntry(id raw, NSString* jbAppsDir, NSString**
   }
 }
 
-static inline BOOL isBundleOwnedByJBRecord(NSString* appPath, NSString* entryName,
-                                           NSString* expectedBundleID, id prevRecord,
-                                           NSString* jbAppsDir) {
-  NSDictionary* info = installDictionary([appPath stringByAppendingPathComponent:@"Info.plist"]);
-  if ([info isKindOfClass:NSDictionary.class]) {
-    NSString* bid = info[@"CFBundleIdentifier"];
-    if ([bid isKindOfClass:NSString.class] && bid.length && ![bid isEqualToString:expectedBundleID]) {
+// Hash the source, never the staged copy whose executable may have grown during signing.
+// Include names, kinds and link targets, and do not follow links out of the bundle.
+static NSData* jbDigest(NSData* data) {
+  if (!data) return nil;
+  uint8_t bytes[32];
+  adhoc_sha256(data.bytes, data.length, bytes);
+  return [NSData dataWithBytes:bytes length:sizeof bytes];
+}
+
+static NSData* jbFingerprint(NSString* path) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSArray* entries = [fm contentsOfDirectoryAtPath:path error:nil];
+  if (!entries) return nil;
+  NSMutableData* tree = [NSMutableData data];
+  for (NSString* name in [entries sortedArrayUsingSelector:@selector(compare:)]) {
+    @autoreleasepool {
+      NSString* child = [path stringByAppendingPathComponent:name];
+      struct stat st;
+      if (lstat(child.fileSystemRepresentation, &st)) return nil;
+      NSData* digest = nil;
+      if (S_ISDIR(st.st_mode)) digest = jbFingerprint(child);
+      else if (S_ISLNK(st.st_mode))
+        digest = jbDigest([[fm destinationOfSymbolicLinkAtPath:child error:nil] dataUsingEncoding:NSUTF8StringEncoding]);
+      else if (S_ISREG(st.st_mode))
+        digest = jbDigest([NSData dataWithContentsOfFile:child options:NSDataReadingMappedIfSafe error:nil]);
+      if (!digest) return nil;
+      [tree appendData:jbDigest([name dataUsingEncoding:NSUTF8StringEncoding])];
+      [tree appendBytes:&st.st_mode length:sizeof st.st_mode];
+      [tree appendData:digest];
+    }
+  }
+  return jbDigest(tree);
+}
+
+// Restart between the backup rename and publication. Prefer restoring an absent
+// bundle. A conflicting live copy may retire its backup only after registration.
+static BOOL recoverJBBackup(NSString* dir, NSString* bundleID, RegisterBundle rebuild, JBIsInstalled installed) {
+  if (absent(dir)) return YES;
+  if (!realDirectory(dir)) return NO;
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSArray* entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+  if (!entries) return NO;
+  for (NSString* name in entries) {
+    if (!appName(name)) return NO;
+    NSString* backup = [dir stringByAppendingPathComponent:name];
+    NSString* live = [dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+    if (!realDirectory(backup)) return NO;
+    // The package may rename Old.app to New.app without changing the bundle ID.
+    NSString* container = dir.stringByDeletingLastPathComponent;
+    NSArray* children = [fm contentsOfDirectoryAtPath:container error:nil];
+    if (!children) return NO;
+    BOOL published = NO;
+    for (NSString* child in children) {
+      if (!appName(child)) continue;
+      NSString* candidate = [container stringByAppendingPathComponent:child];
+      if (!realDirectory(candidate)) continue;
+      NSDictionary* info = installDictionary([candidate stringByAppendingPathComponent:@"Info.plist"]);
+      if (![info[@"CFBundleIdentifier"] isEqual:bundleID]) continue;
+      if (installed && installed(bundleID, candidate, info)) {
+        published = YES;
+        break;
+      }
+      // Move an unpublished replacement back to staging before restoring the original.
+      NSString* staging = [container stringByAppendingPathComponent:@".jb-staging"];
+      if (![fm createDirectoryAtPath:staging withIntermediateDirectories:NO attributes:nil error:nil] &&
+          !realDirectory(staging)) return NO;
+      if (!moveAside(candidate, [staging stringByAppendingPathComponent:child])) return NO;
+    }
+    if (published) {
+      if (![fm removeItemAtPath:backup error:nil]) return NO;
+      continue;
+    }
+    if (!moveAside(backup, live)) return NO;
+    NSDictionary* old = installDictionary([live stringByAppendingPathComponent:@"Info.plist"]);
+    if (rebuild && (!old || !rebuild(bundleID, live, YES, old))) {
+      (void)moveAside(live, backup);
       return NO;
     }
   }
-  if (hasJBSyncMarker(appPath, expectedBundleID)) return YES;
-  if (!prevRecord) return NO;
-  NSString *pc = nil, *ps = nil, *recordedApp = nil;
-  BOOL recordMarked = NO;
-  extractTrackedJBEntry(prevRecord, jbAppsDir, &pc, &ps, &recordedApp, &recordMarked);
-  if (recordMarked) return NO;
-  if (recordedApp.length && ![entryName isEqualToString:recordedApp]) return NO;
-  return YES;
+  return rmdir(dir.fileSystemRepresentation) == 0;
 }
 
-// Recovers or preserves any unrestored .app bundle left inside <containerPath>/<backupName> by
-// a previous interrupted swap or failed rollback. If a live replacement bundle exists without
-// kJBCommitMarker (daemon stopped after publishing stagingApp but before LaunchServices
-// confirmed registration), rolls the uncommitted replacement back to the backup bundle and
-// re-registers it before cleaning <backupName>.
-static inline BOOL recoverPendingJBBackup(NSString* containerPath, NSString* backupName,
-                                          NSString* bundleID, id prevRecord, NSString* jbAppsDir,
-                                          RegisterBundle rebuild, JBIsInstalled isInstalled) {
-  NSFileManager* fm = NSFileManager.defaultManager;
-  NSString* backupDir = [containerPath stringByAppendingPathComponent:backupName];
-  if (absent(backupDir)) return YES;
-  if (!realDirectory(backupDir)) return NO;
-  NSArray<NSString*>* backupEntries = [fm contentsOfDirectoryAtPath:backupDir error:nil];
-  if (!backupEntries) return NO;
-
-  NSMutableArray<NSString*>* backedApps = [NSMutableArray array];
-  for (NSString* name in backupEntries) {
-    if (appName(name)) [backedApps addObject:name];
-  }
-  if (!backedApps.count) {
-    [fm removeItemAtPath:backupDir error:nil];
-    return absent(backupDir);
-  }
-
-  NSArray<NSString*>* liveEntries = [fm contentsOfDirectoryAtPath:containerPath error:nil];
-  if (!liveEntries) return NO;
-  NSMutableArray<NSString*>* liveApps = [NSMutableArray array];
-  BOOL hasCommittedRegisteredLiveApp = NO;
-  for (NSString* name in liveEntries) {
-    if (!appName(name)) continue;
-    NSString* liveApp = [containerPath stringByAppendingPathComponent:name];
-    if (!realDirectory(liveApp)) return NO;  // non-directory obstacle at an .app path
-    NSDictionary* liveInfo = installDictionary([liveApp stringByAppendingPathComponent:@"Info.plist"]);
-    if (!isBundleOwnedByJBRecord(liveApp, name, bundleID, prevRecord, jbAppsDir)) {
-      // A marker-free user IPA took ownership of containerPath after an interrupted rootless
-      // swap: never delete the IPA, and retire the obsolete rootless backup once the IPA's
-      // registration is confirmed.
-      BOOL ipaConfirmed = liveInfo != nil && (!isInstalled || isInstalled(bundleID, liveApp, liveInfo));
-      if (!ipaConfirmed) return NO;
-      hasCommittedRegisteredLiveApp = YES;
-      continue;
-    }
-    [liveApps addObject:liveApp];
-    if (liveInfo && hasJBCommitMarker(liveApp)) {
-      BOOL confirmed = (isInstalled && isInstalled(bundleID, liveApp, liveInfo)) ||
-                       (!isInstalled && (!rebuild || rebuild(bundleID, liveApp, YES, liveInfo)));
-      if (!confirmed && rebuild && rebuild(bundleID, liveApp, YES, liveInfo)) {
-        confirmed = YES;
-      }
-      if (confirmed) hasCommittedRegisteredLiveApp = YES;
-    }
-  }
-
-  if (!hasCommittedRegisteredLiveApp) {
-    // Either no live .app exists (rollback restoration failed previously), or an interrupted
-    // swap published a candidate without confirming LaunchServices registration: remove any
-    // uncommitted candidate first, then restore and re-register the working backup bundle.
-    for (NSString* uncommitted in liveApps) {
-      if (![fm removeItemAtPath:uncommitted error:nil] || !absent(uncommitted)) {
-        return NO;
-      }
-    }
-    NSString* restored = nil;
-    for (NSString* old in backedApps) {
-      NSString* dst = [containerPath stringByAppendingPathComponent:old];
-      if (!moveAside([backupDir stringByAppendingPathComponent:old], dst)) {
-        return NO;
-      }
-      restored = dst;
-    }
-    if (restored) {
-      NSDictionary* oldInfo =
-          installDictionary([restored stringByAppendingPathComponent:@"Info.plist"]);
-      if (rebuild && !rebuild(bundleID, restored, oldInfo != nil, oldInfo)) {
-        // Move back into backupDir so the next scan retries registration before discarding backup.
-        for (NSString* old in backedApps) {
-          (void)moveAside([containerPath stringByAppendingPathComponent:old],
-                          [backupDir stringByAppendingPathComponent:old]);
-        }
-        return NO;
-      }
-      (void)writeJBCommitMarker(restored);
-    }
-  }
-
-  [fm removeItemAtPath:backupDir error:nil];
-  return absent(backupDir);
+static inline BOOL saveJBOwners(NSString* path, NSDictionary* records) {
+  NSString* parent = path.stringByDeletingLastPathComponent;
+  if (parent.length)
+    [NSFileManager.defaultManager createDirectoryAtPath:parent withIntermediateDirectories:YES
+                                             attributes:nil error:nil];
+  NSData* out = [NSPropertyListSerialization dataWithPropertyList:records
+                                                          format:NSPropertyListBinaryFormat_v1_0
+                                                         options:0 error:nil];
+  return [out writeToFile:path atomically:YES];
 }
 
-static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* trackingPlistPath,
-                                                NSString* pkgClientSrcPath, BOOL enabled,
-                                                JBContainerLookup lookupContainer,
-                                                JBSignBinary signFn, RegisterBundle rebuild,
-                                                JBIsInstalled isInstalled) {
+static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlistPath,
+                                     NSString* pkgClientSrcPath, JBContainerLookup lookupContainer,
+                                     JBSignBinary signFn, RegisterBundle rebuild,
+                                     JBIsInstalled isInstalled) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSDictionary* rawPrev = installDictionary(trackingPlistPath);
-  NSDictionary* prevTracked = [rawPrev isKindOfClass:NSDictionary.class] ? rawPrev : @{};
+  if (!rawPrev && !absent(trackingPlistPath)) {
+    NSLog(@"JB apps: cannot read ownership records, skipping synchronization");
+    return;
+  }
+  NSDictionary* prevTracked = rawPrev ?: @{};
+  NSMutableDictionary* persisted = [prevTracked mutableCopy];
 
-  NSArray<NSString*>* items = nil;
-  if (!enabled) {
-    items = @[];
-  } else {
-    NSError* scanErr = nil;
-    items = [fm contentsOfDirectoryAtPath:jbAppsDir error:&scanErr];
-    if (!items) {
-      // Only treat jbAppsDir as empty when lstat confirms ENOENT. Any other enumeration error
-      // (EACCES, EIO, EMFILE, transient mount state) aborts without removing tracked apps.
-      if (!absent(jbAppsDir)) {
-        NSLog(@"JB apps: cannot enumerate %@ (%@); preserving tracked apps", jbAppsDir,
-              scanErr.localizedDescription);
-        return;
-      }
-      items = @[];
+  NSError* scanErr = nil;
+  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:jbAppsDir error:&scanErr];
+  if (!items) {
+    // Only treat jbAppsDir as empty when lstat confirms ENOENT. Any other enumeration error
+    // (EACCES, EIO, EMFILE, transient mount state) aborts without removing tracked apps.
+    if (!absent(jbAppsDir)) {
+      NSLog(@"JB apps: cannot enumerate %@ (%@); preserving tracked apps", jbAppsDir,
+            scanErr.localizedDescription);
+      return;
     }
+    items = @[];
   }
   if (!items.count && !prevTracked.count) return;
 
@@ -306,73 +251,44 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
         continue;
       }
 
-      // Recover or preserve any unrestored bundle from an earlier interrupted swap or failed
-      // rollback before checking container ownership or staging a replacement.
-      if (!recoverPendingJBBackup(bundle.path, @".jb-backup", bundleID, prevTracked[bundleID],
-                                  jbAppsDir, rebuild, isInstalled) ||
-          !recoverPendingJBBackup(bundle.path, @".jb-remove-backup", bundleID, prevTracked[bundleID],
-                                  jbAppsDir, rebuild, isInstalled)) {
-        NSLog(@"JB app %@: pending backup in %@ could not be recovered yet; preserving backup",
-              bundleID, bundle.path);
+      NSString* backupDir = [bundle.path stringByAppendingPathComponent:@".jb-backup"];
+      NSString* removeDir = [bundle.path stringByAppendingPathComponent:@".jb-remove-backup"];
+      if (!recoverJBBackup(backupDir, bundleID, rebuild, isInstalled) ||
+          !recoverJBBackup(removeDir, bundleID, rebuild, isInstalled)) {
         preservePrevious();
         continue;
       }
-
-      // Check ownership BEFORE both the up-to-date and staging/replacement paths: if the shared
-      // MCM container currently holds a user-installed IPA (not synced by jb_sync), preserve the
-      // IPA untouched and omit bundleID from JB tracking even while the rootless source remains.
-      NSArray<NSString*>* existingInContainer = [fm contentsOfDirectoryAtPath:bundle.path error:nil];
-      if (!existingInContainer) {
+      NSData* fingerprint = jbFingerprint(srcApp);
+      if (!fingerprint) {
         preservePrevious();
         continue;
       }
-      BOOL foreignIPAInContainer = NO;
-      for (NSString* existingEntry in existingInContainer) {
-        if (!appName(existingEntry)) continue;
-        NSString* existingPath = [bundle.path stringByAppendingPathComponent:existingEntry];
-        if (!realDirectory(existingPath)) continue;
-        if (!isBundleOwnedByJBRecord(existingPath, existingEntry, bundleID, prevTracked[bundleID],
-                                     jbAppsDir)) {
-          foreignIPAInContainer = YES;
-          break;
-        }
-      }
-      if (foreignIPAInContainer) {
-        NSLog(@"JB app %@: container %@ holds a user-installed IPA; preserving IPA",
-              bundleID, bundle.path);
-        continue;
-      }
-
       NSDictionary* record = @{
         @"container" : bundle.path,
         @"source" : srcApp,
         @"app" : item,
-        @"jb_owned" : @YES,
+        @"digest" : fingerprint,
       };
 
       NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
       struct stat dstSt;
       BOOL upToDate =
           realDirectory(dstApp) &&
-          stat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
-          dstSt.st_size == srcSt.st_size && dstSt.st_mtime >= srcSt.st_mtime;
+          lstat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
+          S_ISREG(dstSt.st_mode) && [record isEqual:prevTracked[bundleID]];
       if (upToDate) {
         NSMutableDictionary<NSString*, id>* dstCache = [NSMutableDictionary dictionary];
         dstCache[dstApp] = info;
         BOOL clientOk = !isSileo ||
                         installPkgClientBinaryAt([dstApp stringByAppendingPathComponent:@"giveMeRoot"],
                                                  pkgClientSrcPath, signFn, dstCache);
-        if (clientOk && writeJBSyncMarker(dstApp, bundleID)) {
-          if (isInstalled && isInstalled(bundleID, dstApp, info)) {
-            (void)writeJBCommitMarker(dstApp);
-            tracked[bundleID] = record;
-            continue;
-          }
-          if (rebuild && rebuild(bundleID, dstApp, YES, info)) {
-            (void)writeJBCommitMarker(dstApp);
-            tracked[bundleID] = record;
-            continue;
-          }
+        if (clientOk && isInstalled && isInstalled(bundleID, dstApp, info)) {
+          tracked[bundleID] = record;
+          continue;
+        }
+        if (clientOk && rebuild && rebuild(bundleID, dstApp, YES, info)) {
+          tracked[bundleID] = record;
+          continue;
         }
       }
 
@@ -380,9 +296,7 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
       // required by signBinary to attach main-app entitlements (team + keychain access group).
       NSString* stagingDir = [bundle.path stringByAppendingPathComponent:@".jb-staging"];
       NSString* stagingApp = [stagingDir stringByAppendingPathComponent:item];
-      NSString* backupDir = [bundle.path stringByAppendingPathComponent:@".jb-backup"];
       [fm removeItemAtPath:stagingDir error:nil];
-
       if (![fm createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:&err] ||
           ![fm copyItemAtPath:srcApp toPath:stagingApp error:&err]) {
         NSLog(@"JB app %@: staging copy failed: %@", bundleID, err.localizedDescription);
@@ -390,9 +304,6 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
         preservePrevious();
         continue;
       }
-      // Strip any inherited commit marker on stagingApp; kJBCommitMarker is written only after
-      // LaunchServices registration succeeds for the published dstApp.
-      unlink([stagingApp stringByAppendingPathComponent:kJBCommitMarker].fileSystemRepresentation);
 
       chmod(stagingApp.fileSystemRepresentation, 0755);
       NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
@@ -425,9 +336,6 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
           signFailed = YES;
         }
       }
-      if (!signFailed && !writeJBSyncMarker(stagingApp, bundleID)) {
-        signFailed = YES;
-      }
       if (signFailed) {
         [fm removeItemAtPath:stagingDir error:nil];
         preservePrevious();
@@ -445,6 +353,12 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
       BOOL backupOk = YES;
       for (NSString* old in containerEntries) {
         if (!appName(old)) continue;
+        // A package appearing after an IPA must not take over its container.
+        if (!prevTracked[bundleID]) {
+          NSLog(@"JB app %@: leaving an existing unmanaged application in place", bundleID);
+          backupOk = NO;
+          break;
+        }
         if (!backedUp.count &&
             ![fm createDirectoryAtPath:backupDir withIntermediateDirectories:YES attributes:nil error:&err]) {
           backupOk = NO;
@@ -458,25 +372,32 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
         [backedUp addObject:old];
       }
 
+      // First installs have no backup. Record ownership before publication so
+      // a restart during registration cannot mistake the new app for an IPA.
+      // Keep every other owner's last durable record until reconciliation ends.
+      if (backupOk && !prevTracked[bundleID]) {
+        persisted[bundleID] = record;
+        if (!saveJBOwners(trackingPlistPath, persisted)) {
+          [persisted removeObjectForKey:bundleID];
+          [fm removeItemAtPath:stagingDir error:nil];
+          NSLog(@"JB app %@: cannot record ownership, leaving container unchanged", bundleID);
+          continue;
+        }
+      }
       BOOL swapOk = backupOk && moveAside(stagingApp, dstApp);
       [fm removeItemAtPath:stagingDir error:nil];
       BOOL registered = swapOk && (!rebuild || rebuild(bundleID, dstApp, YES, info));
       if (!registered) {
         NSLog(@"JB app %@: swap/registration failed (swap=%d); rolling back", bundleID, swapOk);
-        // Only remove dstApp when swapOk published stagingApp there; if backup creation or
-        // moving the previous bundle aside failed (!backupOk), dstApp still holds the working app.
-        if (swapOk && !absent(dstApp)) [fm removeItemAtPath:dstApp error:nil];
+        if (swapOk) [fm removeItemAtPath:dstApp error:nil];
         NSString* restoredOld = nil;
-        BOOL allRestored = YES;
         for (NSString* old in backedUp) {
           NSString* target = [bundle.path stringByAppendingPathComponent:old];
           if (moveAside([backupDir stringByAppendingPathComponent:old], target)) {
             restoredOld = target;
-          } else {
-            allRestored = NO;
           }
         }
-        if (allRestored) [fm removeItemAtPath:backupDir error:nil];
+        (void)rmdir(backupDir.fileSystemRepresentation);  // only if fully restored
         if (restoredOld && rebuild) {
           NSDictionary* oldInfo =
               installDictionary([restoredOld stringByAppendingPathComponent:@"Info.plist"]);
@@ -486,7 +407,6 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
         continue;
       }
 
-      (void)writeJBCommitMarker(dstApp);
       [fm removeItemAtPath:backupDir error:nil];
       tracked[bundleID] = record;
       if (signedCount > 0) NSLog(@"JB app %@: ad-hoc signed %u Mach-O file(s)", bundleID, signedCount);
@@ -495,23 +415,20 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
   }
 
   // Reconcile removals: only remove a previously tracked bundle when lstat on its recorded
-  // /private/var/jb/Applications/<App>.app confirms ENOENT (or Sileo is disabled for this boot),
-  // verify container ownership so a replacement IPA is never removed, and keep a backup until
+  // /private/var/jb/Applications/<App>.app confirms ENOENT, and keep a backup until
   // LaunchServices rebuild confirms unregistration.
   for (NSString* oldID in prevTracked) {
     if (tracked[oldID]) continue;
     NSString *oldContainer = nil, *oldSource = nil, *oldApp = nil;
-    BOOL recordMarked = NO;
-    extractTrackedJBEntry(prevTracked[oldID], jbAppsDir, &oldContainer, &oldSource, &oldApp,
-                          &recordMarked);
+    extractTrackedJBEntry(prevTracked[oldID], jbAppsDir, &oldContainer, &oldSource, &oldApp);
     if (!oldContainer.length) continue;
 
-    if (enabled && oldSource.length) {
+    if (oldSource.length) {
       if ([seenSourcePaths containsObject:oldSource] || !absent(oldSource)) {
         tracked[oldID] = prevTracked[oldID];
         continue;
       }
-    } else if (enabled && !absent(jbAppsDir)) {
+    } else if (!absent(jbAppsDir)) {
       // Legacy string record without a recorded source path: verify inside oldContainer which
       // .app leaf was installed and check <jbAppsDir>/<leaf> via lstat before removing.
       NSArray<NSString*>* existing = [fm contentsOfDirectoryAtPath:oldContainer error:nil];
@@ -533,44 +450,21 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
     }
 
     if (!realDirectory(oldContainer)) continue;
-    if (!recoverPendingJBBackup(oldContainer, @".jb-backup", oldID, prevTracked[oldID],
-                                jbAppsDir, rebuild, isInstalled) ||
-        !recoverPendingJBBackup(oldContainer, @".jb-remove-backup", oldID, prevTracked[oldID],
-                                jbAppsDir, rebuild, isInstalled)) {
+    NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
+    if (!recoverJBBackup([oldContainer stringByAppendingPathComponent:@".jb-backup"], oldID, rebuild, isInstalled) ||
+        !recoverJBBackup(rmBackup, oldID, rebuild, isInstalled)) {
       tracked[oldID] = prevTracked[oldID];
       continue;
     }
-
     NSArray<NSString*>* entries = [fm contentsOfDirectoryAtPath:oldContainer error:nil];
     if (!entries) {
       tracked[oldID] = prevTracked[oldID];
       continue;
     }
-
-    NSMutableArray<NSString*>* jbEntries = [NSMutableArray array];
-    BOOL hasForeignApp = NO;
-    for (NSString* entry in entries) {
-      if (!appName(entry)) continue;
-      NSString* entryPath = [oldContainer stringByAppendingPathComponent:entry];
-      if (!realDirectory(entryPath)) continue;
-      if (isBundleOwnedByJBRecord(entryPath, entry, oldID, prevTracked[oldID], jbAppsDir)) {
-        [jbEntries addObject:entry];
-      } else {
-        hasForeignApp = YES;
-      }
-    }
-    // An IPA has taken ownership of oldContainer: retire the stale JB tracking record without
-    // moving or unregistering the user's IPA bundle.
-    if (hasForeignApp && !jbEntries.count) {
-      NSLog(@"JB app %@: container %@ is now owned by an installed IPA; retiring JB tracking",
-            oldID, oldContainer);
-      continue;
-    }
-
-    NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
     NSMutableArray<NSString*>* movedOut = [NSMutableArray array];
     BOOL moveOk = YES;
-    for (NSString* entry in jbEntries) {
+    for (NSString* entry in entries) {
+      if (!appName(entry)) continue;
       if (!movedOut.count &&
           ![fm createDirectoryAtPath:rmBackup withIntermediateDirectories:YES attributes:nil error:nil]) {
         moveOk = NO;
@@ -585,19 +479,14 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
     }
     if (!movedOut.count && moveOk) continue;  // already gone
 
-    BOOL unregOk = moveOk && !hasForeignApp && (!rebuild || rebuild(oldID, nil, NO, nil));
-    if (!unregOk && !(moveOk && hasForeignApp)) {
+    BOOL unregOk = moveOk && (!rebuild || rebuild(oldID, nil, NO, nil));
+    if (!unregOk) {
       NSString* restored = nil;
-      BOOL allRestored = YES;
       for (NSString* entry in movedOut) {
         NSString* dst = [oldContainer stringByAppendingPathComponent:entry];
-        if (moveAside([rmBackup stringByAppendingPathComponent:entry], dst)) {
-          restored = dst;
-        } else {
-          allRestored = NO;
-        }
+        if (moveAside([rmBackup stringByAppendingPathComponent:entry], dst)) restored = dst;
       }
-      if (allRestored) [fm removeItemAtPath:rmBackup error:nil];
+      (void)rmdir(rmBackup.fileSystemRepresentation);
       if (restored && rebuild) {
         NSDictionary* oldInfo =
             installDictionary([restored stringByAppendingPathComponent:@"Info.plist"]);
@@ -610,23 +499,8 @@ static inline void syncJailbreakAppsWithEnabled(NSString* jbAppsDir, NSString* t
     NSLog(@"JB app %@ unregistered and removed from %@", oldID, oldContainer);
   }
 
-  if (![tracked isEqualToDictionary:prevTracked]) {
-    NSString* parent = trackingPlistPath.stringByDeletingLastPathComponent;
-    if (parent.length) [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData* out = [NSPropertyListSerialization dataWithPropertyList:tracked
-                                                             format:NSPropertyListBinaryFormat_v1_0
-                                                            options:0
-                                                              error:nil];
-    if (out) [out writeToFile:trackingPlistPath atomically:YES];
-  }
-}
-
-static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlistPath,
-                                     NSString* pkgClientSrcPath, JBContainerLookup lookupContainer,
-                                     JBSignBinary signFn, RegisterBundle rebuild,
-                                     JBIsInstalled isInstalled) {
-  syncJailbreakAppsWithEnabled(jbAppsDir, trackingPlistPath, pkgClientSrcPath, YES, lookupContainer,
-                               signFn, rebuild, isInstalled);
+  if (![tracked isEqualToDictionary:persisted] && !saveJBOwners(trackingPlistPath, tracked))
+    NSLog(@"JB apps: cannot save reconciled ownership records");
 }
 
 #endif  // IDROID_JB_SYNC_H

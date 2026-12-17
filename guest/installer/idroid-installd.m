@@ -47,6 +47,7 @@
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -56,6 +57,7 @@ extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buf
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buffersize);
 
 #include "adhoc_sign.h"
+#include "clipboard_restore.h"
 #import "install_transaction.h"
 #import "install_registration.h"
 #import "jb_sync.h"
@@ -95,12 +97,6 @@ static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 static NSString* const kJBApps = @"/private/var/jb/Applications";
 static NSString* const kJBRegisteredApps = @"/private/var/idroid/jb-apps.plist";
 static NSString* const kPkgClientBinary = @"/usr/libexec/idroid-pkgclient";
-static const char kSileoEnabledMarker[] = "/private/var/idroid/sileo-enabled";
-
-static BOOL isSileoEnabled(void) {
-  struct stat st;
-  return stat(kSileoEnabledMarker, &st) == 0 && S_ISREG(st.st_mode);
-}
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -215,8 +211,6 @@ static void watchOrientationLock(void) {
 
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
 // appear by its name).
-static void registerJBApps(void);
-
 static void watchHome(void) {
   static int token;
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
@@ -235,9 +229,6 @@ static void watchHome(void) {
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
         publishOrientationLock(YES);  // a new SpringBoard: what it has now
-      });
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool { registerJBApps(); }
       });
     }
   });
@@ -429,17 +420,62 @@ static NSString *clipboardContainer(LSApplicationWorkspace *ws, NSString *ident)
   return folder.length && [[NSUUID alloc] initWithUUIDString:folder] ? folder : nil;
 }
 
+static struct ClipboardRestoreState gClipboardRestore;
+
+static void *springBoardServices(void) {
+  static void *framework;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    framework = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY);
+  });
+  return framework;
+}
+
+static NSString *frontmostApplication(void) {
+  void *sbs = springBoardServices();
+  if (!sbs) return nil;
+  CFStringRef (*copyFront)(void) = dlsym(sbs, "SBSCopyFrontmostApplicationDisplayIdentifier");
+  if (!copyFront) return nil;
+  CFStringRef ident = copyFront();
+  return ident ? CFBridgingRelease(ident) : nil;
+}
+
+static void suspendFrontmostApplication(void) {
+  void *sbs = springBoardServices();
+  if (!sbs) return;
+  void (*suspendFront)(void) = dlsym(sbs, "SBSSuspendFrontmostApplication");
+  if (suspendFront) suspendFront();
+}
+
 // Tell Android which container was actually opened, not just which apps have
 // left pipes behind. The marker carries no clipboard data.
 static void openClipboard(LSApplicationWorkspace *ws) {
   if (![ws respondsToSelector:@selector(openApplicationWithBundleID:)]) return;
+  NSString *previous = frontmostApplication();
   for (NSString *ident in @[@"dev.idroid.install", @"dev.idroid.clip"]) {
     NSString *folder = clipboardContainer(ws, ident);
     if (!folder.length || ![ws openApplicationWithBundleID:ident]) continue;
+    clipboard_restore_begin(&gClipboardRestore, previous.UTF8String, ident.UTF8String);
     NSString *selection = [NSString stringWithFormat:@"%@\n%@", ident, folder];
     [selection writeToFile:[kInbox stringByAppendingPathComponent:@".clipboard-client"]
                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
     return;
+  }
+}
+
+// Return iOS to whichever app or Home Screen was visible before a clipboard
+// transfer brought iDroid Assistant forward, unless the user already left it.
+static void restoreClipboard(LSApplicationWorkspace *ws) {
+  NSString *current = frontmostApplication();
+  char target[sizeof gClipboardRestore.previous];
+  enum ClipboardRestoreAction action = clipboard_restore_finish(
+      &gClipboardRestore, current.UTF8String, target, sizeof target);
+  if (action == kClipboardRestoreApp) {
+    if (![ws respondsToSelector:@selector(openApplicationWithBundleID:)] ||
+        ![ws openApplicationWithBundleID:@(target)])
+      suspendFrontmostApplication();
+  } else if (action == kClipboardRestoreHome) {
+    suspendFrontmostApplication();
   }
 }
 
@@ -600,13 +636,10 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
              !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
       NSLog(@"Cannot register the Android folder group with ContainerManager.");
   }
-  unlink([app stringByAppendingPathComponent:kJBSyncMarker].fileSystemRepresentation);
-  unlink([app stringByAppendingPathComponent:kJBCommitMarker].fileSystemRepresentation);
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   pthread_mutex_lock(&g_install_lock);
-  NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],
-                                     info, rebuildRegistration, report);
-  if (!failure) retireTrackedJBApp(kJBRegisteredApps, bundleID);
+  NSString* failure = replaceIPA(kJBRegisteredApps, entry, bundle.path, bundleID, apps[0],
+                                [ws applicationIsInstalled:bundleID], info, rebuildRegistration, report);
   pthread_mutex_unlock(&g_install_lock);
   if (!failure) {
     *installedID = bundleID;
@@ -656,19 +689,22 @@ static void ensureManagedHelpers(void) {
   }
 }
 
+// Read once before scheduling any workers. Missing or older kernels default to off.
+static BOOL packagesEnabled;
+
 static void registerJBApps(void) {
-  const BOOL enabled = isSileoEnabled();
+  if (!packagesEnabled) return;
   pthread_mutex_lock(&g_install_lock);
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  syncJailbreakAppsWithEnabled(
-      kJBApps, kJBRegisteredApps, kPkgClientBinary, enabled,
+  syncJailbreakApps(
+      kJBApps, kJBRegisteredApps, kPkgClientBinary,
       ^NSURL*(NSString* bundleID, NSError** err) {
         NSURL* b = container(@"MCMAppContainer", bundleID, err);
         if (!b || !container(@"MCMAppDataContainer", bundleID, err)) return nil;
         return b;
       },
       ^enum AdhocSignResult(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache) {
-        return signBinary(binaryPath, infoCache, YES);
+        return signBinary(binaryPath, infoCache, NO);
       },
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {
@@ -918,7 +954,7 @@ static void prepBootstrapOnce(void) {
 
 static const char kPkgSock[] = "/private/var/idroid/pkgd.sock";
 static const uint32_t kPkgMagic = 0x4944504Bu;  // "IDPK"
-enum { kPkgMaxArgs = 256u };
+static const uint32_t kPkgMaxArgs = 256u;
 static const uint32_t kPkgMaxArgLen = 16384u;
 static const size_t kPkgMaxTotalBytes = 256u * 1024u;
 
@@ -979,7 +1015,6 @@ static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
   return strcmp(peerReal, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(peerReal, "/private/var/jb/usr/bin/ldrestart") == 0 ||
          strcmp(peerReal, "/private/var/jb/usr/bin/launchctl") == 0 ||
-         strcmp(peerReal, "/private/var/jb/usr/bin/uicache") == 0 ||
          strcmp(peerReal, "/private/var/jb/sbin/reboot") == 0;
 }
 
@@ -1169,19 +1204,29 @@ static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
 }
 
 static void pkgRestartSpringBoard(void) {
-  // Restart backboardd together with SpringBoard/Preferences/Sileo so backboardd's HID
-  // orientation pipeline cleanly rebinds on iPadOS and newly installed tweaks take effect.
   static const char* const kTargets[] = {
       "/Applications/Preferences.app/Preferences",
-      "/usr/libexec/backboardd",
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
       "Sileo",
   };
-  pkgKillByExactPath(kTargets, 4);
+  pkgKillByExactPath(kTargets, 3);
 }
 
-static void pkgRestartUserspace(void) {
-  pkgRestartSpringBoard();
+// The Android app watches this marker and uses Kernel.restartPhone to stop every guest
+// process and launch a new ikernel/launchd boot. A SpringBoard kill is not a userspace reboot.
+static BOOL pkgRestartUserspace(void) {
+  const char* tmp = "/private/var/idroid/reboot-request.tmp";
+  const char* marker = "/private/var/idroid/reboot-request";
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return NO;
+  const char request[] = "restart\n";
+  BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
+  if (close(fd) != 0) written = NO;
+  if (!written || rename(tmp, marker) != 0) {
+    unlink(tmp);
+    return NO;
+  }
+  return YES;
 }
 
 static void closePipePair(int p[2]) {
@@ -1338,11 +1383,6 @@ static const char* pkgResolveCommandName(const char* raw) {
 }
 
 static void handlePkgClient(int cfd) {
-  if (!isSileoEnabled()) {
-    pkgSendError(cfd, "idroid-pkgd: package service disabled\n");
-    close(cfd);
-    return;
-  }
   prepBootstrapOnce();
 
   BOOL rebootOnly = NO;
@@ -1411,8 +1451,8 @@ static void handlePkgClient(int cfd) {
     if (!argsOk) {
       pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
     } else {
-      pkgRestartUserspace();
-      pkgSendExit(cfd, 0);
+      if (pkgRestartUserspace()) pkgSendExit(cfd, 0);
+      else pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
     }
     goto done;
   }
@@ -1431,16 +1471,13 @@ static void handlePkgClient(int cfd) {
     if (!allowReload) {
       pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
     } else {
-      if (userspace) pkgRestartUserspace();
-      else pkgRestartSpringBoard();
-      pkgSendExit(cfd, 0);
+      if (userspace && !pkgRestartUserspace())
+        pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
+      else {
+        if (!userspace) pkgRestartSpringBoard();
+        pkgSendExit(cfd, 0);
+      }
     }
-    goto done;
-  }
-
-  if (strcmp(cmd, "uicache") == 0) {
-    @autoreleasepool { registerJBApps(); }
-    pkgSendExit(cfd, 0);
     goto done;
   }
 
@@ -1469,27 +1506,9 @@ static void handlePkgClient(int cfd) {
     goto done;
   }
 
-  if (strcmp(cmd, "killall") == 0) {
-    BOOL allowKill = NO;
-    for (uint32_t i = 1; i < argc; ++i) {
-      if (argv[i][0] == '-') continue;
-      if (strcasecmp(argv[i], "SpringBoard") == 0 ||
-          strcasecmp(argv[i], "backboardd") == 0 ||
-          strcasecmp(argv[i], "Preferences") == 0 ||
-          strcasecmp(argv[i], "Sileo") == 0) {
-        allowKill = YES;
-      } else {
-        allowKill = NO;
-        break;
-      }
-    }
-    if (!allowKill) {
-      pkgSendError(cfd, "idroid-pkgd: killall target not permitted\n");
-    } else {
-      pkgSendExit(cfd, 0);
-      usleep(50000);
-      pkgRestartSpringBoard();
-    }
+  if (strcmp(cmd, "uicache") == 0) {
+    @autoreleasepool { registerJBApps(); }
+    pkgSendExit(cfd, 0);
     goto done;
   }
 
@@ -1601,11 +1620,10 @@ done:
 
 static void watchPkgService(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    mkdir("/private/var/idroid", 0755);
-    unlink(kPkgSock);
-    if (!isSileoEnabled()) return;
     prepBootstrapOnce();
     if (!realDirectory(@"/private/var/jb")) return;
+    mkdir("/private/var/idroid", 0755);
+    unlink(kPkgSock);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sfd < 0) {
       NSLog(@"pkgd: socket failed: %s", strerror(errno));
@@ -1645,10 +1663,15 @@ int main(int argc, char **argv) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }
   @autoreleasepool {
+    int enabled = 0;
+    size_t size = sizeof enabled;
+    packagesEnabled = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
+                      size == sizeof enabled && enabled == 1;
     watchControls();
     watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
-    watchPkgService();
+    if (packagesEnabled) watchPkgService();
+    else unlink(kPkgSock);  // a socket left by an earlier boot
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
@@ -1665,12 +1688,16 @@ int main(int argc, char **argv) {
       if (fd < 0) sleep(10);
       else {
         ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0 && errno != EINTR) return 1;
-        if (n > 0 && memchr(buf, 'U', n)) @autoreleasepool {
-          if (!removeHelper(@"dev.idroid.install", @"Install.app"))
-            alert(@"iDroid", @"Could not uninstall the assistant.");
-        } else if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
-          openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+        if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
+        for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
+          if (buf[i] == 'U') {
+            if (!removeHelper(@"dev.idroid.install", @"Install.app"))
+              alert(@"iDroid", @"Could not uninstall the assistant.");
+          } else if (buf[i] == 'C') {
+            openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+          } else if (buf[i] == 'c') {
+            restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+          }
         }
       }
     }

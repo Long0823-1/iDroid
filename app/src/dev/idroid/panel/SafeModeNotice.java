@@ -37,14 +37,14 @@ final class SafeModeNotice {
     }
 
     /** Removes any notice left from a previous boot before starting a fresh system. */
-    static void forget(Context c) {
+    static synchronized void forget(Context c) {
         file(c).delete();
         NotificationManager nm = c.getApplicationContext().getSystemService(NotificationManager.class);
         if (nm != null) nm.cancel(NOTIFICATION);
     }
 
     /** Reads and consumes safe-mode.txt if present, then shows notification and dialog. */
-    static void checkAndShow(Activity activity) {
+    static synchronized void checkAndShow(Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         File f = file(activity);
         if (!f.isFile()) return;
@@ -63,8 +63,8 @@ final class SafeModeNotice {
             }
         } catch (Exception ignored) {
         }
-        // Consume once so the dialog does not re-trigger on every focus/resume cycle.
-        f.delete();
+        // Consume once so concurrent FileObserver events or resume cycles do not duplicate it.
+        if (!f.delete() && f.exists()) return;
 
         final Context app = activity.getApplicationContext();
         final String title = app.getString(R.string.safemode_title);
@@ -94,7 +94,7 @@ final class SafeModeNotice {
                 != PackageManager.PERMISSION_GRANTED) {
             return;
         }
-        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        NotificationManager nm = app.getApplicationContext().getSystemService(NotificationManager.class);
         if (nm == null) return;
         nm.createNotificationChannel(new NotificationChannel(
                 CHANNEL, app.getString(R.string.safemode_channel),

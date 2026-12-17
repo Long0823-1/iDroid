@@ -42,6 +42,11 @@ public final class BackgroundService extends Service {
         if (s != null) s.stopSelf();
     }
 
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
     /** Updates the foreground notification text and actions (e.g. after toggling iPhone Duo fold). */
     static void refresh(Context c) {
         BackgroundService s = running;

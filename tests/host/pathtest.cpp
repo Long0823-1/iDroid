@@ -5,6 +5,7 @@
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
 //   scripts/test-host.sh
+#include <fcntl.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -428,7 +429,6 @@ int main() {
     }
     unlink(jbsym2); unlink(jbsym); unlink(jb2); unlink(jb1);
     at("/private/var/jb", jb1); rmdir(jb1);
-
     // iOS app data container SELinux hardlink fallback (e.g. LoiLoNote School .lnfragment -> files/).
     char app_dir[path::kMax], files_dir[path::kMax], frag_src[path::kMax], frag_dst[path::kMax];
     at("/private/var/mobile", app_dir); mkdir(app_dir, 0755);

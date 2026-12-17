@@ -871,6 +871,16 @@ int main(int argc, char** argv) {
     bad += !ok;
   }
 
+  // Package services default off. A guest cannot turn them on.
+  {
+    int writable = 1, enabled = -1;
+    size_t size = sizeof enabled;
+    (void)sysctlbyname("kern.idroid.packages", NULL, NULL, &writable, sizeof writable);
+    int ok = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
+             size == sizeof enabled && !enabled;
+    printf("package services disabled: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
   // 18. AF_UNIX LOCAL_PEERPID, stock CS_STATUS preservation without --tweaks,
   //     /var/jb non-root chown EPERM, and /var/jb link + 0440 mode persistence.
   {
@@ -1005,7 +1015,6 @@ int main(int argc, char** argv) {
     printf("proc-start-time: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
-
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

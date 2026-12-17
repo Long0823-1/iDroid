@@ -120,10 +120,6 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
-namespace {
-constexpr const char* kModeAttr = "user.idroid.mode";
-}
-
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path && path::is_android_storage_host_path(host_path)) return 0;
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
@@ -149,10 +145,10 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 
-// Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
-// always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
-// on them avoids three getxattr syscalls per stat/getattrlist during LaunchServices and
-// dyld scans.
+// Files on the immutable System volume or /dev default to root:wheel and normally carry no
+// user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
+// APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
+// owner query for ordinary immutable paths avoids xattr syscalls during scans.
 bool is_immutable_system_path(const char* host_path) {
   if (!host_path) return false;
   if (strncmp(host_path, "/dev/", 5) == 0 || strcmp(host_path, "/dev") == 0) return true;
@@ -164,6 +160,9 @@ bool is_immutable_system_path(const char* host_path) {
   auto match = [&](const char* prefix, size_t n) {
     return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
   };
+  // /usr/local holds guest-installed programs and tests. Their recorded ownership,
+  // modes and flags must remain visible even though the rest of /usr is firmware.
+  if (match("/usr/local", 10)) return false;
   return match("/System", 7) || match("/Applications", 13) || match("/usr", 4) ||
          match("/bin", 4) || match("/sbin", 5);
 }
@@ -188,6 +187,94 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
                         : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
   return 0;
+}
+
+namespace {
+constexpr const char* kCrtimeAttr = "user.idroid.crtime";
+}
+
+// Where no creation time is kept: on a macOS guest the sealed System volume only (its
+// /Applications and /System/Volumes/Data are writable), on iOS the immutable trees.
+static bool crtime_never_kept(const char* host_path) {
+  return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
+}
+
+// The name the policy goes by: host_path, or the file's own name where that is a
+// /proc/self/fd/N name (setattrlist's) or where only the descriptor is given.
+static const char* crtime_policy_path(const char* host_path, int fd, char* buf, size_t len) {
+  char proc[32];
+  const char* link = nullptr;
+  if (host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0) {
+    link = host_path;
+  } else if (!host_path && fd >= 0) {
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    link = proc;
+  }
+  if (!link) return host_path;
+  ssize_t n = readlink(link, buf, len - 1);
+  if (n <= 0) return host_path;
+  buf[n] = 0;
+  return buf;
+}
+
+int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  // Not written where get_guest_crtime never looks (iOS's immutable trees).
+  char name[4096];
+  if (const char* p = crtime_policy_path(host_path, fd, name, sizeof name); p && crtime_never_kept(p)) return 0;
+  struct ::stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  if (r != 0) return err(errno);
+  // user.* xattrs only on regular files and directories (set_guest_flags).
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  int64_t v[2] = {sec, nsec};
+  r = fd >= 0 ? fsetxattr(fd, kCrtimeAttr, v, sizeof v, 0)
+              : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
+                        : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
+  if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  return 0;
+}
+
+bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec) {
+  // The policy goes by the name (the descriptor's, where only it is given); the value is read
+  // from the descriptor where there is one, so that a file unlinked or renamed since keeps its.
+  char name[4096];
+  const char* p = crtime_policy_path(host_path, fd, name, sizeof name);
+  if (!p && fd < 0) return false;
+  if (p && crtime_never_kept(p)) return false;  // no xattr lookups there
+  int64_t v[2];
+  ssize_t n;
+  if (fd >= 0) {
+    n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
+    // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
+    // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
+    // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
+    struct ::stat st;
+    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+      char proc[32];
+      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      n = getxattr(proc, kCrtimeAttr, v, sizeof v);
+    }
+  } else {
+    n = follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v) : lgetxattr(host_path, kCrtimeAttr, v, sizeof v);
+  }
+  if (n != static_cast<ssize_t>(sizeof v)) return false;
+  *sec = v[0];
+  *nsec = v[1];
+  return true;
+}
+
+void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow) {
+  struct ::stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  if (r != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return;
+  int64_t sec, nsec;
+  if (!get_guest_crtime(host_path, fd, follow, &sec, &nsec)) {
+    sec = old_ctime.tv_sec;  // what was reported until now (the change time)
+    nsec = old_ctime.tv_nsec;
+  }
+  if (st.st_mtim.tv_sec < sec || (st.st_mtim.tv_sec == sec && st.st_mtim.tv_nsec < nsec))
+    set_guest_crtime(host_path, fd, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, follow);
 }
 
 bool g_macos_ssv = false;
@@ -348,7 +435,17 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     return;
   }
   if (host_path && is_immutable_system_path(host_path)) {
-    if (need_owner) st.st_uid = st.st_gid = 0;
+    if (need_owner) {
+      st.st_uid = st.st_gid = 0;
+      if (st.st_mode & (S_ISUID | S_ISGID)) {
+        uint32_t own[2];
+        ssize_t on = getxattr(host_path, kOwnerAttr, own, sizeof own);
+        if (on == sizeof own) {
+          st.st_uid = own[0];
+          st.st_gid = own[1];
+        }
+      }
+    }
     return;
   }
   if (need_owner) {

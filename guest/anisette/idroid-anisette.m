@@ -43,6 +43,7 @@ static BOOL gEnabled = YES;
 static NSString *gServerURL = nil;
 static NSString *gMescalURL = nil;
 static NSString *gAbsintheURL = nil;
+static NSString *gKbsyncURL = nil;
 
 static void alog(NSString *fmt, ...) {
   va_list ap;
@@ -115,6 +116,9 @@ static void loadConfig(void) {
     } else if ([k isEqualToString:@"absinthe_url"] && v.length > 0) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gAbsintheURL = v;
+    } else if ([k isEqualToString:@"kbsync_url"] && v.length > 0) {
+      while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
+      gKbsyncURL = v;
     }
   }
 }
@@ -952,14 +956,16 @@ static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSDat
     id au = st[@"au"];
     id ed = st[@"ed"];
     NSMutableString *extra = [NSMutableString string];
-    if (statusCode >= 400 || [urlStr containsString:@"setup.icloud.com"]) {
+    if (statusCode >= 400 || [urlStr containsString:@"setup.icloud.com"] ||
+        [urlStr containsString:@"itunes.apple.com"]) {
       NSArray *pk = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
       [extra appendFormat:@" plistKeys=[%@]", [pk componentsJoinedByString:@","]];
       // Non-secret status/error fields only (never log tokens, emails, names, cookies, or IDs).
       for (NSString *k in @[
              @"status", @"status-message", @"localizedError", @"error", @"errorCode",
              @"errorMessage", @"errorTitle", @"code", @"title", @"message", @"reason",
-             @"protocolVersion"
+             @"protocolVersion", @"failureType", @"customerMessage", @"jingleDocType",
+             @"cancel-purchase-batch", @"m-allowed"
            ]) {
         id v = dict[k] ?: (resp != dict ? resp[k] : nil);
         if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
@@ -1729,6 +1735,12 @@ static void hookDelegateClassIfNeeded(Class cls) {
   }
   alog(@"hooked delegate %@ (resp=%d data=%d comp=%d chal=%d tchal=%d)",
        name, mr != NULL, md != NULL, mc != NULL, mch != NULL, mtch != NULL);
+  if ([name isEqualToString:@"AMSURLDelegateProxy"]) {
+    Class amsSessCls = NSClassFromString(@"AMSURLSession");
+    if (amsSessCls && amsSessCls != cls) {
+      hookDelegateClassIfNeeded(amsSessCls);
+    }
+  }
 }
 
 static id hooked_beginDataTask(
@@ -2658,6 +2670,11 @@ static IMP gOrigAMSMescalSessionSignErr = NULL;
 static IMP gOrigAMSMescalSessionPrime = NULL;
 static IMP gOrigAMSMescalSessionPrimeErr = NULL;
 static IMP gOrigAMSMescalSessionVerify = NULL;
+static BOOL gHookedAMSKeybag = NO;
+static IMP gOrigAMSKeybagSync = NULL;
+static IMP gOrigAMSKeybagSyncLegacy = NULL;
+static IMP gOrigAMSKeybagImport = NULL;
+static IMP gOrigAMSKeybagImportLegacy = NULL;
 
 static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger type) {
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
@@ -2869,6 +2886,146 @@ static id hooked_amsMescalSessionVerify(id self, SEL _cmd, NSData *data, NSData 
   return nil;
 }
 
+static NSString *resolveKbsyncURL(void) {
+  if (gKbsyncURL.length > 0) return gKbsyncURL;
+  if ([gMescalURL hasSuffix:@"/mescal"]) {
+    return [[gMescalURL substringToIndex:gMescalURL.length - 7] stringByAppendingString:@"/kbsync"];
+  }
+  return nil;
+}
+
+static NSData *requestRemoteKbsync(id accountID, NSUInteger txType) {
+  NSString *urlStr = resolveKbsyncURL();
+  if (!urlStr.length) return nil;
+  NSURL *endpoint = [NSURL URLWithString:urlStr];
+  if (!endpoint) return nil;
+  NSMutableDictionary *bodyObj = [NSMutableDictionary dictionary];
+  bodyObj[@"transaction_type"] = @(txType);
+  if ([accountID isKindOfClass:[NSNumber class]]) {
+    bodyObj[@"account_id"] = accountID;
+  } else if ([accountID isKindOfClass:[NSString class]]) {
+    bodyObj[@"account_id"] = @([((NSString *)accountID) longLongValue]);
+  } else {
+    bodyObj[@"account_id"] = @0;
+  }
+  NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
+  if (!jsonData) return nil;
+  NSInteger sc = 0;
+  NSError *err = nil;
+  NSData *resp = nil;
+  int savedErrno = 0;
+  if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
+    errno = 0;
+    resp = httpPostPlain(endpoint, jsonData, &sc);
+    savedErrno = errno;
+  } else {
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:endpoint];
+    r.HTTPMethod = @"POST";
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    r.HTTPBody = jsonData;
+    r.timeoutInterval = 10.0;
+    resp = syncHTTPRequest(r, &sc, &err);
+  }
+  if (!resp.length || sc < 200 || sc >= 300) {
+    alog(@"AMSKeybag remote relay failed tx=%lu sc=%ld errno=%d err=%@",
+         (unsigned long)txType, (long)sc, savedErrno, err.localizedDescription);
+    return nil;
+  }
+  id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+  if ([obj isKindOfClass:[NSDictionary class]]) {
+    NSString *b64 = ((NSDictionary *)obj)[@"data"];
+    if ([b64 isKindOfClass:[NSString class]] && b64.length > 0) {
+      NSData *kb = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+      if (kb.length > 0) {
+        alog(@"AMSKeybag remote relay OK tx=%lu len=%lu", (unsigned long)txType, (unsigned long)kb.length);
+        return kb;
+      }
+    }
+  }
+  return nil;
+}
+
+static BOOL requestRemoteKbsyncImport(NSData *data) {
+  NSString *base = resolveKbsyncURL();
+  if (!base.length || !data.length) return NO;
+  NSURL *endpoint = [NSURL URLWithString:[base stringByAppendingString:@"/import"]];
+  if (!endpoint) return NO;
+  NSDictionary *bodyObj = @{@"data" : [data base64EncodedStringWithOptions:0]};
+  NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
+  if (!jsonData) return NO;
+  NSInteger sc = 0;
+  NSData *resp = nil;
+  if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
+    resp = httpPostPlain(endpoint, jsonData, &sc);
+  } else {
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:endpoint];
+    r.HTTPMethod = @"POST";
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    r.HTTPBody = jsonData;
+    r.timeoutInterval = 10.0;
+    resp = syncHTTPRequest(r, &sc, nil);
+  }
+  BOOL ok = (resp.length > 0 && sc >= 200 && sc < 300);
+  alog(@"AMSKeybag remote import len=%lu sc=%ld ok=%d", (unsigned long)data.length, (long)sc, (int)ok);
+  return ok;
+}
+
+static NSData *hooked_amsKeybagSync(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
+  NSData *kb = requestRemoteKbsync(accountID, txType);
+  if (kb.length > 0) {
+    if (error) *error = nil;
+    return kb;
+  }
+  NSError *localErr = nil;
+  NSData *orig = gOrigAMSKeybagSync
+                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSync)(
+                           self, _cmd, accountID, txType, &localErr)
+                     : nil;
+  alog(@"AMSKeybag local sync tx=%lu len=%lu err=%@",
+       (unsigned long)txType, (unsigned long)orig.length, formatErrChain(localErr));
+  if (error) *error = localErr;
+  return orig;
+}
+
+static NSData *hooked_amsKeybagSyncLegacy(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
+  NSData *kb = requestRemoteKbsync(accountID, txType);
+  if (kb.length > 0) {
+    if (error) *error = nil;
+    return kb;
+  }
+  NSError *localErr = nil;
+  NSData *orig = gOrigAMSKeybagSyncLegacy
+                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSyncLegacy)(
+                           self, _cmd, accountID, txType, &localErr)
+                     : nil;
+  alog(@"AMSKeybag local syncLegacy tx=%lu len=%lu err=%@",
+       (unsigned long)txType, (unsigned long)orig.length, formatErrChain(localErr));
+  if (error) *error = localErr;
+  return orig;
+}
+
+static BOOL hooked_amsKeybagImport(id self, SEL _cmd, NSData *data, NSError **error) {
+  if (requestRemoteKbsyncImport(data)) {
+    if (error) *error = nil;
+    return YES;
+  }
+  if (gOrigAMSKeybagImport) {
+    return ((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImport)(self, _cmd, data, error);
+  }
+  return NO;
+}
+
+static BOOL hooked_amsKeybagImportLegacy(id self, SEL _cmd, NSData *data, NSError **error) {
+  if (requestRemoteKbsyncImport(data)) {
+    if (error) *error = nil;
+    return YES;
+  }
+  if (gOrigAMSKeybagImportLegacy) {
+    return ((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImportLegacy)(self, _cmd, data, error);
+  }
+  return NO;
+}
+
 static void installAMSHooksIfPresent(void) {
   Class amsAni = NSClassFromString(@"AMSAnisette");
   if (amsAni) {
@@ -2928,6 +3085,30 @@ static void installAMSHooksIfPresent(void) {
              (int)(s1 != NULL), (int)(s2 != NULL), (int)(p1 != NULL), (int)(v1 != NULL),
              (int)(gMescalURL.length > 0));
       }
+    }
+  }
+  Class amsKeybag = NSClassFromString(@"AMSKeybag");
+  if (amsKeybag) {
+    [gLock lock];
+    BOOL doneK = gHookedAMSKeybag;
+    if (!doneK) gHookedAMSKeybag = YES;
+    [gLock unlock];
+    if (!doneK) {
+      Method k1 = class_getInstanceMethod(
+          amsKeybag, NSSelectorFromString(@"keybagSyncDataWithAccountID:transactionType:error:"));
+      if (k1) gOrigAMSKeybagSync = method_setImplementation(k1, (IMP)hooked_amsKeybagSync);
+      Method k2 = class_getInstanceMethod(
+          amsKeybag, NSSelectorFromString(@"keybagSyncData:transactionType:outError:"));
+      if (k2) gOrigAMSKeybagSyncLegacy = method_setImplementation(k2, (IMP)hooked_amsKeybagSyncLegacy);
+      Method i1 = class_getInstanceMethod(
+          amsKeybag, NSSelectorFromString(@"importKeybagWithData:error:"));
+      if (i1) gOrigAMSKeybagImport = method_setImplementation(i1, (IMP)hooked_amsKeybagImport);
+      Method i2 = class_getInstanceMethod(
+          amsKeybag, NSSelectorFromString(@"importKeybagData:outError:"));
+      if (i2) gOrigAMSKeybagImportLegacy = method_setImplementation(i2, (IMP)hooked_amsKeybagImportLegacy);
+      alog(@"hooked AMSKeybag (sync=%d leg=%d imp=%d impLeg=%d relay=%d)",
+           (int)(k1 != NULL), (int)(k2 != NULL), (int)(i1 != NULL), (int)(i2 != NULL),
+           (int)(resolveKbsyncURL().length > 0));
     }
   }
 }

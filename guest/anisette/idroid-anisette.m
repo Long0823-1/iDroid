@@ -42,6 +42,7 @@ static NSString *gProcName = nil;
 static BOOL gEnabled = YES;
 static NSString *gServerURL = nil;
 static NSString *gMescalURL = nil;
+static NSString *gAbsintheURL = nil;
 
 static void alog(NSString *fmt, ...) {
   va_list ap;
@@ -111,6 +112,9 @@ static void loadConfig(void) {
     } else if ([k isEqualToString:@"mescal_url"] && v.length > 0) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gMescalURL = v;
+    } else if ([k isEqualToString:@"absinthe_url"] && v.length > 0) {
+      while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
+      gAbsintheURL = v;
     }
   }
 }
@@ -2278,7 +2282,7 @@ static NSString *loadAbsintheRelayURL(void) {
   if (stat(kAbsintheRelayConfPath.UTF8String, &st) != 0) {
     cachedURL = nil;
     cachedMtime = -1;
-    return nil;
+    return gAbsintheURL;
   }
   if (st.st_mtime == cachedMtime) return cachedURL;
   cachedMtime = st.st_mtime;
@@ -2711,16 +2715,27 @@ static NSData *requestRemoteMescalSignature(NSData *payload, NSInteger type, NSS
   if (urlStr.length > 0) bodyObj[@"url"] = urlStr;
   NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
   if (!jsonData) return nil;
-  NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:endpoint];
-  r.HTTPMethod = @"POST";
-  [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-  r.HTTPBody = jsonData;
-  r.timeoutInterval = 10.0;
   NSInteger sc = 0;
   NSError *err = nil;
-  NSData *resp = syncHTTPRequest(r, &sc, &err);
+  NSData *resp = nil;
+  int savedErrno = 0;
+  if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
+    // Use raw POSIX sockets for local HTTP relays so App Transport Security and NSURLSession
+    // queue serialization never block or time out inside sandboxed apps like AppStore.
+    errno = 0;
+    resp = httpPostPlain(endpoint, jsonData, &sc);
+    savedErrno = errno;
+  } else {
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:endpoint];
+    r.HTTPMethod = @"POST";
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    r.HTTPBody = jsonData;
+    r.timeoutInterval = 10.0;
+    resp = syncHTTPRequest(r, &sc, &err);
+  }
   if (!resp.length || sc < 200 || sc >= 300) {
-    alog(@"AMSMescal remote relay failed sc=%ld err=%@", (long)sc, err.localizedDescription);
+    alog(@"AMSMescal remote relay failed sc=%ld errno=%d err=%@",
+         (long)sc, savedErrno, err.localizedDescription);
     return nil;
   }
   id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];

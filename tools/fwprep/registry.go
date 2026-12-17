@@ -691,6 +691,12 @@ func backlightService(node *regNode, id *ids) *regNode {
 		return 0
 	}
 	most, mid, least := fixed("LmaxProduct"), fixed("LmidProduct"), fixed("LminProduct")
+	if most == 0 {
+		// Newer OLED / foldable DeviceTrees (e.g. iPhone Duo) omit LmaxProduct from
+		// /backlight; supply sane 16.16 fixed-point nit defaults so CoreBrightness never
+		// initializes against an all-zero calibration range.
+		most, mid, least = 600<<16, 155<<16, 2<<16
+	}
 	level := func(min, max, v uint64) vDict {
 		return vDict{{"min", vNum(min)}, {"max", vNum(max)}, {"value", vNum(v)}}
 	}

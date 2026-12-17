@@ -472,8 +472,8 @@ const (
 	pauthLrUnary     = 0xDAC1A3FE // PACI{A,B}SPPC, PACNBI{A,B}SPPC, {PAC,AUT}I{A,B}171615
 	autSppcMask    = 0xFFC0001F
 	autSppc        = 0xF380001F // AUTIASPP{C} / AUTIBSPPC #imm16
-	autSppcrMask   = 0xFFFFFBE0
-	autSppcr       = 0xDAC193E0 // AUTIASPPCR / AUTIBSPPCR Xm
+	autSppcrMask   = 0xFFFFF81F
+	autSppcr       = 0xDAC1901E // AUTIASPPCR / AUTIBSPPCR Xm (Xm != 31 in bits 9:5)
 	retSppcMask    = 0xFFC0001F
 	retSppc        = 0x5500001F // RETAASPPC / RETABSPPC #imm16
 	retSppcrMask   = 0xFFFFFBE0
@@ -590,7 +590,7 @@ func plainPauth(w uint32) uint32 {
 		w&xpacdMask == xpacd,
 		w&pauthLrUnaryMask == pauthLrUnary,
 		w&autSppcMask == autSppc,
-		w&autSppcrMask == autSppcr:
+		w&autSppcrMask == autSppcr && (w>>5)&0x1F != 0x1F:
 		return insnNop
 	case w&cpaAddSubMask == cpaAddpt:
 		if (w>>10)&7 <= 4 {

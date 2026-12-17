@@ -1927,14 +1927,69 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
                             uint64_t ool_out, uint64_t* ool_written,
                             std::vector<uint64_t>& oscal, std::vector<uint8_t>& obytes,
                             int32_t* ret_out) {
+  static constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7u);
   *ret_out = kIOReturnSuccess;
   (void)oscal;
-  (void)obytes;
   (void)ool_addr;
+  *ool_written = 0;
+
+  const uint32_t cap = inband_out ? *inband_out : 0;
+  const bool is_fp = (cls == "com_apple_driver_FairPlayIOKit" ||
+                      cls == "AvpFairPlay" || cls == "AvpFairPlayDriver");
+
+  if (is_fp) {
+    if (selector <= 5) {
+      if (inband_out) *inband_out = 0;
+      obytes.clear();
+      return true;
+    }
+    if (selector == 26 && cap >= 4) {
+      // DeviceType query: return software/device type word + model identifier if caller provided 16B.
+      const uint32_t dev_type = 1u;
+      if (cap >= 16) {
+        obytes.assign(16, 0);
+        memcpy(obytes.data(), &dev_type, 4);
+        const char* m = identity::get().machine;
+        size_t ml = m ? strlen(m) : 0;
+        if (ml > 12) ml = 12;
+        if (ml) memcpy(obytes.data() + 4, m, ml);
+        *inband_out = 16;
+      } else {
+        obytes.resize(4);
+        memcpy(obytes.data(), &dev_type, 4);
+        *inband_out = 4;
+      }
+      return true;
+    }
+    if (selector == 7 && cap >= 32) {
+      // KeySeed derivation backed by the persisted vSEP UID key.
+      const uint8_t* key = (g_sep && g_sep->initialized) ? g_sep->uid_key : active_refkey_master();
+      const char* def_lbl = "fp-keyseed";
+      const void* lbl = inband.empty() ? static_cast<const void*>(def_lbl) : static_cast<const void*>(inband.data());
+      const size_t llen = inband.empty() ? 10 : inband.size();
+      obytes.assign(32, 0);
+      hmac_sha256(key, 32, lbl, llen, obytes.data());
+      *inband_out = 32;
+      return true;
+    }
+    if (selector == 40) {
+      // Hardware SEP FairPlay RPC is not available without a physical FairPlay enclave.
+      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
+      if (log_on(Log::kMissing) || cnt < 8) {
+        logf("ikernel: vSEP %s(%s pid %d) sel=40 in=%zu out=%u -> kIOReturnUnsupported",
+             cls.c_str(), prog_base(g_exe_path), proc::self_pid(), inband.size(), cap);
+      }
+      if (inband_out) *inband_out = 0;
+      obytes.clear();
+      *ret_out = kIOReturnUnsupported;
+      return true;
+    }
+  }
+
   uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
-  if (log_on(Log::kMissing) || cnt < 128) {
-    char hex[385] = {};
-    size_t n = inband.size() < 128 ? inband.size() : 128;
+  if (log_on(Log::kMissing) || cnt < 32) {
+    char hex[193] = {};
+    size_t n = inband.size() < 64 ? inband.size() : 64;
     for (size_t i = 0; i < n; ++i)
       snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
     uint64_t s0 = scalars.size() > 0 ? scalars[0] : 0;
@@ -1942,10 +1997,10 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
     logf("ikernel: vSEP %s(%s pid %d) type=%u sel=%u sc_in=%zu(0x%llx,0x%llx) in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
          cls.c_str(), prog_base(g_exe_path), proc::self_pid(), conn_type, selector,
          scalars.size(), static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1),
-         inband.size(), scalar_out, *inband_out, static_cast<unsigned long long>(ool_out), hex);
+         inband.size(), scalar_out, cap, static_cast<unsigned long long>(ool_out), hex);
   }
-  *inband_out = 0;
-  *ool_written = 0;
+  if (inband_out) *inband_out = 0;
+  obytes.clear();
   return true;
 }
 

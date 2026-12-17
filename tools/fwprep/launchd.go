@@ -15,7 +15,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v27\n"
+const launchdPruneVersion = "p1-2-v28\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -164,7 +164,6 @@ var launchdDisabledLabels = []string{
 	// (with RunAtLoad/KeepAlive/LaunchEvents stripped) so Apple Account / iCloud sign-in works.
 	"com.apple.backupd",
 	"com.apple.ndoagent",
-	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -238,6 +237,7 @@ var accountServiceLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.homed",
 	"com.apple.familycircled",
+	"com.apple.amsengagementd",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them

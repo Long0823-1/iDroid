@@ -714,6 +714,7 @@ void add_virtual_services() {
   };
   ensure_service("com_apple_driver_FairPlayIOKit", "com_apple_driver_FairPlayIOKitUserClient");
   ensure_service("AvpFairPlay", "AvpFairPlayUserClient");
+  ensure_service("AvpFairPlayDriver", "AvpFairPlayUserClient");
 
   if (identity::mac()) {
     Node disk;
@@ -1288,7 +1289,31 @@ void clamp_backlight_edr() {
       return cid >= 0 && static_cast<size_t>(cid) < g_nodes.size() && g_nodes[cid].name == "twodbl";
     }), ch.end());
   }
-  if (user_max == 0) return;
+  if (user_max == 0) {
+    // Newer OLED / foldable DeviceTrees (e.g. iPhone Duo) store panel luminance under
+    // /device-tree/exbright instead of /device-tree/backlight. Seed AppleARMBacklight from
+    // exbright (or a 600 nit SDR default) so CoreBrightness never sees zero calibration limits.
+    for (const auto& n : g_nodes) {
+      if (n.name != "exbright") continue;
+      for (const auto& [key, v] : n.props.dict) {
+        uint32_t cur = 0;
+        if (key == "user-accessible-max-nits" && read_u32(v, &cur) && cur > 0) user_max = cur;
+        else if (user_max == 0 && key == "LmaxProduct" && read_u32(v, &cur) && cur > 0) user_max = cur;
+      }
+    }
+    if (user_max == 0) user_max = 600u << 16;
+  }
+  // Also clamp float EDR headroom properties in /device-tree/core-brightness/brightness-*
+  // (used on newer dual-display / foldable DeviceTrees) to 1.0f so SDR content is not dimmed.
+  for (auto& n : g_nodes) {
+    if (n.name.rfind("brightness-", 0) != 0) continue;
+    for (auto& [key, v] : n.props.dict) {
+      uint32_t cur = 0;
+      if ((key == "edr-potential-headroom" || key == "edr-reference-headroom") && read_u32(v, &cur)) {
+        write_u32(v, 0x3f800000u);  // IEEE 754 float 1.0f
+      }
+    }
+  }
   const uint64_t max_milli = (static_cast<uint64_t>(user_max) * 1000ull) >> 16;
   for (auto& n : g_nodes) {
     if (n.name != "AppleARMBacklight") continue;
@@ -1378,6 +1403,15 @@ void configure_platform() {
           if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
         }
       }
+    }
+  }
+  for (auto& n : g_nodes) {
+    if ((n.planes & 2) && n.name == "product" && !n.props.get("udid-version")) {
+      uint32_t ver = 2;
+      Value v;
+      v.t = Value::kData;
+      v.s.assign(reinterpret_cast<const char*>(&ver), sizeof ver);
+      set_prop(n.props, "udid-version", v);
     }
   }
 }
@@ -3945,7 +3979,8 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay";
+         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit" ||
+         cls == "AvpFairPlay" || cls == "AvpFairPlayDriver";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -4593,10 +4628,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const uint64_t opened = g_conns.add(node, type);
       if (g_nodes[node].cls == "com_apple_driver_FairPlayIOKit" ||
           g_nodes[node].cls == "AvpFairPlay" ||
+          g_nodes[node].cls == "AvpFairPlayDriver" ||
           g_nodes[node].cls == "AppleSEPManager") {
-        const char* base = strrchr(g_exe_path, '/');
-        logf("ikernel: SEP open %s type=%u by %s (pid %d)",
-             g_nodes[node].cls.c_str(), type, base ? base + 1 : g_exe_path, proc::self_pid());
+        static std::atomic<uint32_t> sep_open_log{0};
+        if (log_on(Log::kMissing) || sep_open_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+          const char* base = strrchr(g_exe_path, '/');
+          logf("ikernel: SEP open %s type=%u by %s (pid %d)",
+               g_nodes[node].cls.c_str(), type, base ? base + 1 : g_exe_path, proc::self_pid());
+        }
       }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
@@ -5039,7 +5078,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                         ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
         if (sr) { out.ret = sr; return true; }
       } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay" ||
-                 cls == "AppleSEPManager") {
+                 cls == "AvpFairPlayDriver" || cls == "AppleSEPManager") {
         int32_t sr = 0;
         sep::fairplay_or_sep_method(cls, cn.type, selector, scalars, inband, scalar_out,
                                     &inband_out, ool_addr, ool_out, &ool_written, oscal, obytes, &sr);

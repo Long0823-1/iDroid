@@ -38,9 +38,9 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
     }
   }
   if (lacks.pauth_lr) {
-    if ((w & 0xffffe3ffu) == 0xdac1a3feu ||                     // PACI{A,B}SPPC, PACNBI{A,B}SPPC, {PAC,AUT}I{A,B}171615
-        (w & 0xffc0001fu) == 0xf380001fu ||                     // AUTIASPPC, AUTIBSPPC #imm
-        (w & 0xfffffbe0u) == 0xdac193e0u)                       // AUTIASPPCR, AUTIBSPPCR Xm
+    if ((w & 0xffffe3ffu) == 0xdac1a3feu ||                                   // PACI{A,B}SPPC, PACNBI{A,B}SPPC, {PAC,AUT}I{A,B}171615
+        (w & 0xffc0001fu) == 0xf380001fu ||                                   // AUTIASPPC, AUTIBSPPC #imm
+        ((w & 0xfffff81fu) == 0xdac1901eu && ((w >> 5) & 31u) != 31u))        // AUTIASPPCR, AUTIBSPPCR Xm
       return 0xd503201fu;
     if ((w & 0xffc0001fu) == 0x5500001fu ||                     // RETAASPPC, RETABSPPC #imm
         ((w & 0xfffffbe0u) == 0xd65f0be0u && (w & 31u) != 31u)) // RETAASPPCR, RETABSPPCR Xm

@@ -60,6 +60,8 @@ constexpr Case kPauthLr[] = {
     {"autib171615", 0xdac1bffeu, 0xd503201fu},
     {"autibsppc #-0xc8", 0xf3a0065fu, 0xd503201fu},
     {"autiasppc #-0x10", 0xf380009fu, 0xd503201fu},
+    {"autibsppcr x16", 0xdac1961eu, 0xd503201fu},
+    {"autiasppcr x16", 0xdac1921eu, 0xd503201fu},
     {"retabsppc #-0x58", 0x552002dfu, 0xd65f03c0u},
     {"retaasppc #-0x20", 0x5500011fu, 0xd65f03c0u},
     {"retabsppcr x16", 0xd65f0ff0u, 0xd65f03c0u},

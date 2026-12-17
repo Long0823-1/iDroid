@@ -281,7 +281,7 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 bool pauth_lr(mcontext_t& m, uint32_t insn) {
   if ((insn & 0xffffe3ffu) == 0xdac1a3feu ||
       (insn & 0xffc0001fu) == 0xf380001fu ||
-      (insn & 0xfffffbe0u) == 0xdac193e0u) {
+      ((insn & 0xfffff81fu) == 0xdac1901eu && ((insn >> 5) & 31u) != 31u)) {
     m.pc += 4;
     return true;
   }

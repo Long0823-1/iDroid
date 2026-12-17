@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
+# Local changes to github.com/blacktop/go-apfs v1.0.37 (Apache-2.0).
 # Reuse parsed APFS nodes and inflate whole zlib chunks into the caller's buffer.
 
 --- a/reader.go
@@ -13,22 +13,22 @@
 +#include <zlib.h>
 +*/
 +import "C"
-@@ -14,1 +20,3 @@
+@@ -17,1 +23,3 @@
 -	"strings"
 +	"strings"
 +	"sync"
 +	"unsafe"
-@@ -98,1 +106,2 @@
+@@ -108,1 +116,2 @@
 -	data        []byte
 +	node        *readerNode
 +	data        []byte
-@@ -248,1 +257,1 @@
+@@ -326,1 +335,1 @@
 -func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 +func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
-@@ -261,1 +270,1 @@
+@@ -339,1 +348,1 @@
 -	return block.data, nil
 +	return block, nil
-@@ -290,1 +299,13 @@
+@@ -368,1 +377,13 @@
 -func parseReaderNode(data []byte) (readerNode, error) {
 +// Hold the parsed records for the lifetime of the validated block.
 +func (b *readerBlock) parseNode() (readerNode, error) {
@@ -43,19 +43,19 @@
 +}
 +
 +func parseReaderNode(data []byte) (readerNode, error) {
-@@ -350,1 +371,1 @@
+@@ -428,1 +449,1 @@
 -		data, err := r.block(root)
 +		block, err := r.load(root, false)
-@@ -354,1 +375,1 @@
+@@ -432,1 +453,1 @@
 -		node, err := parseReaderNode(data)
 +		node, err := block.parseNode()
-@@ -401,1 +422,1 @@
+@@ -492,1 +513,1 @@
 -	data, err := r.treeBlock(address, hash)
 +	block, err := r.treeBlock(address, hash)
-@@ -405,1 +426,1 @@
+@@ -496,1 +517,1 @@
 -	node, err := parseReaderNode(data)
 +	node, err := block.parseNode()
-@@ -1045,1 +1066,28 @@
+@@ -1313,1 +1334,28 @@
 -func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
 +// zlibResourceChunks bounds each encoded length at readerChunkSize + 1.
 +var encodedPool = sync.Pool{New: func() any { return new([readerChunkSize + 1]byte) }}
@@ -85,7 +85,7 @@
 +}
 +
 +func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
-@@ -1054,1 +1102,13 @@
+@@ -1322,1 +1370,13 @@
 -		data, err := r.chunk(int(off / readerChunkSize))
 +		// Sequential extraction consumes each whole chunk once. Inflate it
 +		// into the caller's buffer instead of allocating and caching a copy.
@@ -102,7 +102,7 @@
 +		data, err := r.chunk(index)
 --- a/reader_test.go
 +++ b/reader_test.go
-@@ -673,1 +673,16 @@
+@@ -894,1 +894,16 @@
 -	var out [7]byte
 +	// Read full chunks into a single destination, including the short final one.
 +	whole := make([]byte, file.Size)

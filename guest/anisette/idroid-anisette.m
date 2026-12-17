@@ -190,6 +190,21 @@ static NSData *syncHTTPRequest(NSURLRequest *req, NSInteger *outStatus, NSError 
   return resultData;
 }
 
+static NSString *const kModernGSAUserAgent = @"akd/1.0 CFNetwork/1568.200.51 Darwin/24.1.0";
+
+// Apple's GSA edge (gsa.apple.com/grandslam/GsService2) aggressively returns HTTP 503 HTML
+// (~70% rate) to legacy macOS 10.12 Sierra User-Agents (CFNetwork/811.x / Darwin/16.x)
+// returned by older Anisette v3 templates. Upgrade legacy UAs to a modern Darwin UA.
+static NSString *sanitizeGSAUserAgent(NSString *ua) {
+  if (!ua.length) return kModernGSAUserAgent;
+  if ([ua containsString:@"Darwin/16."] || [ua containsString:@"Darwin/17."] ||
+      [ua containsString:@"Darwin/18."] || [ua containsString:@"CFNetwork/811."] ||
+      [ua containsString:@"CFNetwork/889."] || [ua containsString:@"CFNetwork/978."]) {
+    return kModernGSAUserAgent;
+  }
+  return ua;
+}
+
 static NSDictionary *syncApplePlistPOST(NSString *urlStr,
                                         NSDictionary *requestDict,
                                         NSString *clientInfo,
@@ -205,7 +220,7 @@ static NSDictionary *syncApplePlistPOST(NSString *urlStr,
   [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Accept"];
   [req setValue:clientInfo ?: @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
       forHTTPHeaderField:@"X-MMe-Client-Info"];
-  [req setValue:userAgent ?: @"akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+  [req setValue:sanitizeGSAUserAgent(userAgent)
       forHTTPHeaderField:@"User-Agent"];
   [req setValue:deviceID forHTTPHeaderField:@"X-Mme-Device-Id"];
   [req setValue:iso8601NowUTC() forHTTPHeaderField:@"X-Apple-I-Client-Time"];
@@ -247,7 +262,7 @@ static NSDictionary *fetchAppleURLBag(NSString *clientInfo, NSString *userAgent,
   [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Accept"];
   [req setValue:clientInfo ?: @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
       forHTTPHeaderField:@"X-MMe-Client-Info"];
-  [req setValue:userAgent ?: @"akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+  [req setValue:sanitizeGSAUserAgent(userAgent)
       forHTTPHeaderField:@"User-Agent"];
   [req setValue:deviceID forHTTPHeaderField:@"X-Mme-Device-Id"];
   [req setValue:iso8601NowUTC() forHTTPHeaderField:@"X-Apple-I-Client-Time"];
@@ -291,9 +306,8 @@ static void writePublicMetaFromState(NSDictionary *state) {
   meta[@"client_info"] = [state[@"client_info"] isKindOfClass:[NSString class]]
                              ? state[@"client_info"]
                              : @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-  meta[@"user_agent"] = [state[@"user_agent"] isKindOfClass:[NSString class]]
-                            ? state[@"user_agent"]
-                            : @"akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+  meta[@"user_agent"] = sanitizeGSAUserAgent(
+      [state[@"user_agent"] isKindOfClass:[NSString class]] ? state[@"user_agent"] : nil);
   if ([state[@"routing_info"] isKindOfClass:[NSString class]]) {
     meta[@"rinfo"] = state[@"routing_info"];
   }
@@ -416,7 +430,7 @@ static NSDictionary *provisionAnisetteV3(void) {
 
   // 1. Query /v3/client_info
   NSString *clientInfo = @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-  NSString *userAgent = @"akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+  NSString *userAgent = kModernGSAUserAgent;
   {
     NSURL *ciURL = [NSURL URLWithString:[gServerURL stringByAppendingString:@"/v3/client_info"]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:ciURL];
@@ -427,7 +441,9 @@ static NSDictionary *provisionAnisetteV3(void) {
       NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
       if ([j isKindOfClass:[NSDictionary class]]) {
         if ([j[@"client_info"] isKindOfClass:[NSString class]]) clientInfo = j[@"client_info"];
-        if ([j[@"user_agent"] isKindOfClass:[NSString class]]) userAgent = j[@"user_agent"];
+        if ([j[@"user_agent"] isKindOfClass:[NSString class]]) {
+          userAgent = sanitizeGSAUserAgent(j[@"user_agent"]);
+        }
       }
     } else {
       alog(@"v3 /client_info unavailable (status=%ld), skipping v3 provisioning", (long)st);
@@ -608,7 +624,7 @@ static NSDictionary<NSString *, NSString *> *fetchHeadersV3(NSDictionary *state,
     hdrs[@"X-MMe-Client-Info"] = state[@"client_info"];
   }
   if ([state[@"user_agent"] isKindOfClass:[NSString class]]) {
-    hdrs[@"User-Agent"] = state[@"user_agent"];
+    hdrs[@"User-Agent"] = sanitizeGSAUserAgent(state[@"user_agent"]);
   }
   hdrs[@"X-Apple-I-Client-Time"] = iso8601NowUTC();
   return hdrs;
@@ -1191,12 +1207,7 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     } else {
       if (ci) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
       if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
-        [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
-      }
-      if ([host containsString:@"gsa.apple.com"] &&
-          [(mreq.URL.path ?: @"") containsString:@"/grandslam/GsService2"]) {
-        // Avoid reusing spent keep-alive connections on Apple's GSA edge, which can trigger 503 HTML.
-        [mreq setValue:@"close" forHTTPHeaderField:@"Connection"];
+        [mreq setValue:sanitizeGSAUserAgent(ua) forHTTPHeaderField:@"User-Agent"];
       }
     }
   }
@@ -1608,11 +1619,10 @@ static void hooked_dynDelegateComplete(
         [gRespLock lock];
         if (sc == 503) {
           gGsa503Streak++;
-          if (gGsa503Streak == 1) backoffSec = 10.0;
-          else if (gGsa503Streak == 2) backoffSec = 30.0;
-          else if (gGsa503Streak == 3) backoffSec = 90.0;
-          else if (gGsa503Streak == 4) backoffSec = 180.0;
-          else if (gGsa503Streak >= 5) backoffSec = 300.0;
+          if (gGsa503Streak == 2) backoffSec = 5.0;
+          else if (gGsa503Streak == 3) backoffSec = 15.0;
+          else if (gGsa503Streak == 4) backoffSec = 30.0;
+          else if (gGsa503Streak >= 5) backoffSec = 60.0;
         } else if (sc >= 200 && sc < 300) {
           gGsa503Streak = 0;
         }

@@ -112,34 +112,8 @@ struct Port {
   mig::Kobj kobj;
   uint8_t nref_tasks;
   bool ref_overflow;
-  uint64_t kobj_data;
-  uint32_t interest_service;  // retained provider port for kIoInterest
-  bool interest_active;       // the registration reply has been received
-  Msg* interest_pending;      // latest change waiting for that reply
-  bool interest_queued;       // a callback waits unread at the wake port: it says it all
-  int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
-  uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
-  Msg* head;
-  Msg* tail;
-  uint32_t count;
-  uint32_t seqno;
-  // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
-  // the set of every mode): `sets` lists them, and a set lists its `members`. Both lists
-  // live in the shared arena and grow as needed.
-  uint32_t* sets;
-  uint32_t nsets, cap_sets;
-  uint32_t* members;
-  uint32_t nmembers, cap_members;
-  // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
-  SoDnRef* so_dn;
-  uint32_t nso_dn, cap_so_dn;
-  int32_t srights;
-  uint32_t mscount;
-  NotifyRef ns_notify;
-  uint64_t context;
-  int32_t hook_task;          // task whose kevent watches this port (-1: none)
+  uint32_t recv_moves;        // bumped each time the receive right leaves its holder (or dies)
   uint32_t hook_name;         // the name it watches it by there (its knote's ident)
-  uint64_t hook_cookie;
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
   bool armed;
   bool interest_active;       // the registration reply has been received

@@ -1283,10 +1283,18 @@ void clamp_backlight_edr() {
   }
   // Detach mini-LED 2D local-dimming backlight child nodes (twodbl) so CoreBrightness / libEDR
   // never classifies the panel as an XDR display and dims SDR content in EDR apps (Instagram).
+  // On iPhone Duo, also detach /device-tree/core-brightness/brightness-* dual-DCP child nodes:
+  // without a real DCP/exbright firmware driver, CoreBrightness mixes the newer array-valued
+  // brightness-* schema with AppleARMBacklight and crashes in -[__NSFrozenArrayM floatValue].
+  const bool is_duo = identity::duo();
   for (auto& n : g_nodes) {
     auto& ch = n.children;
-    ch.erase(std::remove_if(ch.begin(), ch.end(), [](int cid) {
-      return cid >= 0 && static_cast<size_t>(cid) < g_nodes.size() && g_nodes[cid].name == "twodbl";
+    ch.erase(std::remove_if(ch.begin(), ch.end(), [is_duo](int cid) {
+      if (cid < 0 || static_cast<size_t>(cid) >= g_nodes.size()) return false;
+      const std::string& nm = g_nodes[cid].name;
+      if (nm == "twodbl") return true;
+      if (is_duo && nm.rfind("brightness-", 0) == 0) return true;
+      return false;
     }), ch.end());
   }
   if (user_max == 0) {
@@ -1303,15 +1311,21 @@ void clamp_backlight_edr() {
     }
     if (user_max == 0) user_max = 600u << 16;
   }
-  // Also clamp float EDR headroom properties in /device-tree/core-brightness/brightness-*
-  // (used on newer dual-display / foldable DeviceTrees) to 1.0f so SDR content is not dimmed.
-  for (auto& n : g_nodes) {
-    if (n.name.rfind("brightness-", 0) != 0) continue;
-    for (auto& [key, v] : n.props.dict) {
-      uint32_t cur = 0;
-      if ((key == "edr-potential-headroom" || key == "edr-reference-headroom") && read_u32(v, &cur)) {
-        write_u32(v, 0x3f800000u);  // IEEE 754 float 1.0f
-      }
+  if (is_duo) {
+    // Ensure /device-tree/backlight exposes scalar 16.16 luminance limits like single-display iPhones.
+    for (auto& n : g_nodes) {
+      if (n.name != "backlight") continue;
+      auto ensure_u32 = [&](const char* key, uint32_t val) {
+        if (!n.props.get(key)) {
+          Value v;
+          write_u32(v, val);
+          set_prop(n.props, key, v);
+        }
+      };
+      ensure_u32("LmaxProduct", user_max);
+      ensure_u32("LmidProduct", user_max);
+      ensure_u32("LminProduct", 2u << 16);
+      ensure_u32("user-accessible-max-nits", user_max);
     }
   }
   const uint64_t max_milli = (static_cast<uint64_t>(user_max) * 1000ull) >> 16;

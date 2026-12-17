@@ -244,6 +244,8 @@ Sys persona_call(const uint64_t* a) {
       uint32_t id;
       memcpy(&id, info + 4, 4);
       if (id == 0 || id == 0xffffffffu) id = 1000 + t->next_id++;  // PERSONA_ID_NONE: kernel picks
+      for (int i = 0; i < t->n; ++i)
+        if (id_of(i) == id) return Sys::fail(d::EEXIST_);
       memcpy(info + 4, &id, 4);
       memcpy(t->info[t->n++], info, sizeof info);
       if (a[3]) memcpy(gp<uint8_t>(a[3]), &id, 4);
@@ -276,12 +278,34 @@ Sys persona_call(const uint64_t* a) {
     }
     case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
       int32_t want_type = -1;
-      if (op == 9 && a[2]) memcpy(&want_type, gp<uint8_t>(a[2]) + 8, 4);
+      char want_name[256] = {};
+      uint32_t want_uid = 0xffffffffu;
+      if (a[2]) {
+        const uint8_t* p = gp<uint8_t>(a[2]);
+        if (op == 9) {
+          memcpy(&want_type, p + 8, 4);
+        } else {
+          memcpy(want_name, p + 88, sizeof want_name - 1);
+          want_name[sizeof want_name - 1] = '\0';
+          uint32_t ver = 0;
+          memcpy(&ver, p, 4);
+          if (ver >= 2) memcpy(&want_uid, p + 344, 4);
+        }
+      }
       uint64_t cap = 0;
       if (a[4]) memcpy(&cap, gp<uint8_t>(a[4]), 8);
       uint64_t found = 0;
       for (int i = 0; i < t->n; ++i) {
         if (op == 9 && type_of(i) != want_type) continue;
+        if (op == 7) {
+          if (want_name[0] != '\0') {
+            if (strncmp(reinterpret_cast<const char*>(t->info[i] + 88), want_name, 255) != 0) continue;
+          } else if (want_uid != 0xffffffffu) {
+            uint32_t u = 0;
+            memcpy(&u, t->info[i] + 344, 4);
+            if (u != want_uid) continue;
+          }
+        }
         if (a[3] && found < cap) { uint32_t id = id_of(i); memcpy(gp<uint8_t>(a[3]) + 4 * found, &id, 4); }
         ++found;
       }

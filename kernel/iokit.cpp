@@ -1292,8 +1292,11 @@ void clamp_backlight_edr() {
     ch.erase(std::remove_if(ch.begin(), ch.end(), [is_duo](int cid) {
       if (cid < 0 || static_cast<size_t>(cid) >= g_nodes.size()) return false;
       const std::string& nm = g_nodes[cid].name;
-      if (nm == "twodbl") return true;
-      if (is_duo && nm.rfind("brightness-", 0) == 0) return true;
+      if (nm == "twodbl" || (is_duo && nm.rfind("brightness-", 0) == 0)) {
+        g_nodes[cid].parent = -1;
+        g_nodes[cid].planes = 0;
+        return true;
+      }
       return false;
     }), ch.end());
   }
@@ -1312,9 +1315,16 @@ void clamp_backlight_edr() {
     if (user_max == 0) user_max = 600u << 16;
   }
   if (is_duo) {
-    // Ensure /device-tree/backlight exposes scalar 16.16 luminance limits like single-display iPhones.
+    // Ensure /device-tree/backlight exposes the full scalar backlight schema expected by
+    // CoreBrightness's AppleARMBacklight path (including a 101-entry 16.16 marketing table)
+    // and drop DCP-only feature flags whose calibration tables lived under brightness-*.
     for (auto& n : g_nodes) {
       if (n.name != "backlight") continue;
+      auto& d = n.props.dict;
+      d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
+        return kv.first == "gcp-supported" || kv.first == "supports-gcp" ||
+               kv.first == "tw-supported" || kv.first == "supports-twilight";
+      }), d.end());
       auto ensure_u32 = [&](const char* key, uint32_t val) {
         if (!n.props.get(key)) {
           Value v;
@@ -1322,10 +1332,23 @@ void clamp_backlight_edr() {
           set_prop(n.props, key, v);
         }
       };
+      ensure_u32("EDRPotentialHeadroom", 0x10000u);
+      ensure_u32("EDRReferenceHeadroom", 0x10000u);
       ensure_u32("LmaxProduct", user_max);
       ensure_u32("LmidProduct", user_max);
-      ensure_u32("LminProduct", 2u << 16);
+      ensure_u32("LminProduct", user_max);
       ensure_u32("user-accessible-max-nits", user_max);
+      ensure_u32("override-boot-brightness-nits", user_max);
+      ensure_u32("max-nit-value", user_max >> 16);
+      if (!n.props.get("backlight-marketing-table")) {
+        Value tbl;
+        tbl.t = Value::kData;
+        tbl.s.resize(101 * 4);
+        for (size_t off = 0; off < tbl.s.size(); off += 4) {
+          memcpy(tbl.s.data() + off, &user_max, 4);
+        }
+        set_prop(n.props, "backlight-marketing-table", tbl);
+      }
     }
   }
   const uint64_t max_milli = (static_cast<uint64_t>(user_max) * 1000ull) >> 16;

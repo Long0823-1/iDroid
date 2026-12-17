@@ -1189,6 +1189,11 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
       if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
         [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
       }
+      if ([host containsString:@"gsa.apple.com"] &&
+          [(mreq.URL.path ?: @"") containsString:@"/grandslam/GsService2"]) {
+        // Avoid reusing spent keep-alive connections on Apple's GSA edge, which can trigger 503 HTML.
+        [mreq setValue:@"close" forHTTPHeaderField:@"Connection"];
+      }
     }
   }
 
@@ -1599,10 +1604,11 @@ static void hooked_dynDelegateComplete(
         [gRespLock lock];
         if (sc == 503) {
           gGsa503Streak++;
-          if (gGsa503Streak == 2) backoffSec = 15.0;
-          else if (gGsa503Streak == 3) backoffSec = 30.0;
-          else if (gGsa503Streak == 4) backoffSec = 60.0;
-          else if (gGsa503Streak >= 5) backoffSec = 120.0;
+          if (gGsa503Streak == 1) backoffSec = 10.0;
+          else if (gGsa503Streak == 2) backoffSec = 30.0;
+          else if (gGsa503Streak == 3) backoffSec = 90.0;
+          else if (gGsa503Streak == 4) backoffSec = 180.0;
+          else if (gGsa503Streak >= 5) backoffSec = 300.0;
         } else if (sc >= 200 && sc < 300) {
           gGsa503Streak = 0;
         }

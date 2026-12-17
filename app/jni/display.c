@@ -1270,7 +1270,6 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
   return answers;
 }
 
-<<<<<<< HEAD
 // Returns the latest native-resolution guest AHardwareBuffer wrapped as an Android
 // HardwareBuffer, and fills outMeta with {width, height, quarterTurns}.
 JNIEXPORT jobject JNICALL Java_dev_idroid_panel_DisplayLink_captureBufferNative(JNIEnv* env, jclass cls,
@@ -1294,7 +1293,8 @@ JNIEXPORT jobject JNICALL Java_dev_idroid_panel_DisplayLink_captureBufferNative(
   jobject hb = AHardwareBuffer_toHardwareBuffer(env, buf);
   AHardwareBuffer_release(buf);
   return hb;
-=======
+}
+
 // Live presented refresh rate of the physical Android display (bounded by its active mode),
 // used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
@@ -1315,5 +1315,4 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
     send_display_refresh_locked();
   }
   pthread_mutex_unlock(&g_client_lock);
->>>>>>> upstream/main
 }

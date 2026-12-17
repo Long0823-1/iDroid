@@ -177,9 +177,8 @@ final class Gpu {
                 // host's options (-v, --trace: a line for each command buffer), after
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(c, host);
-<<<<<<< HEAD
-                List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                List<String> flags = hostFlags(home);
+                cmd.addAll(flags);
                 // On 6-12 GB phones, reserving 1024 MiB of pinned surface RAM pushes Android's
                 // lmkd into critical pressure and stalls Qualcomm kgsl page allocations in direct
                 // reclaim. Cap surface RAM to 512 MiB unless overridden in gpu-host.args.
@@ -193,9 +192,6 @@ final class Gpu {
                         }
                     }
                 }
-=======
-                cmd.addAll(hostFlags(home));
->>>>>>> upstream/main
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -219,13 +215,8 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
-<<<<<<< HEAD
-                    remember(c, home, a.driver);
-                    if (device.ios()) {
-=======
                     remember(c, home, a, !timedOut);
-                    if (device == Device.PHONE || device == Device.PAD) {
->>>>>>> upstream/main
+                    if (device.ios()) {
                         try {
                             File root = new File(home, "root");
                             if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))

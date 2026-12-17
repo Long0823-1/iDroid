@@ -140,6 +140,7 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int32_t task_role;              // TASK_CATEGORY_POLICY role (TASK_UNSPECIFIED=0, FOREGROUND=1, BACKGROUND=2, ...)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
@@ -152,6 +153,7 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<int64_t> recent_kill_ns;     // steady_clock ns of last guest kill(SIGKILL)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -1314,6 +1316,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
+  uint32_t spawn_darwin_role = 0;
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
@@ -1372,11 +1375,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
            persona[2], persona[3]);
     }
     if (attr) {
-      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8),
+      // psa_pgroup (+12), psa_darwin_role (+0x58).
       memcpy(&flags, reinterpret_cast<void*>(attr), 2);
       memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
+      if (desc[0] >= 0x5c && vm::range_in_guest(attr, 0x5c)) {
+        memcpy(&spawn_darwin_role, reinterpret_cast<uint8_t*>(attr) + 0x58, 4);
+      }
     }
   }
   bool setexec = flags & 0x40;
@@ -1463,6 +1470,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
     }
+    if (spawn_darwin_role) set_darwin_role_of_pid(pid, static_cast<int32_t>(spawn_darwin_role));
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
@@ -1496,6 +1504,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     self().forks++;
     shm::wake_all(&g->events);
     p.task = slot;
+    if (spawn_darwin_role) {
+      // Map PRIO_DARWIN_ROLE_* passed via posix_spawnattr_set_darwin_role_np to task_role_t.
+      switch (spawn_darwin_role) {
+        case 1: p.task_role = 1; break;  // PRIO_DARWIN_ROLE_UI_FOCAL -> TASK_FOREGROUND_APPLICATION
+        case 2: p.task_role = 7; break;  // PRIO_DARWIN_ROLE_UI -> TASK_DEFAULT_APPLICATION
+        case 3: p.task_role = 6; break;  // PRIO_DARWIN_ROLE_NON_UI -> TASK_NONUI_APPLICATION
+        case 4: p.task_role = 2; break;  // PRIO_DARWIN_ROLE_UI_NON_FOCAL -> TASK_BACKGROUND_APPLICATION
+        case 5: p.task_role = 7; break;  // PRIO_DARWIN_ROLE_TAL_LAUNCH -> TASK_DEFAULT_APPLICATION
+        case 6: p.task_role = 8; break;  // PRIO_DARWIN_ROLE_DARWIN_BG -> TASK_DARWINBG_APPLICATION
+        case 7: p.task_role = 9; break;  // PRIO_DARWIN_ROLE_USER_INIT -> TASK_USER_INIT_APPLICATION
+        default: break;
+      }
+    }
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
@@ -2202,6 +2223,73 @@ uint64_t start_abstime_of(int32_t pid) {
   return (p && !p->exited) ? p->start_abstime : 0;
 }
 
+static int32_t darwin_role_to_task_role(int32_t dr) {
+  switch (dr) {
+    case 0: return 0;  // PRIO_DARWIN_ROLE_DEFAULT -> TASK_UNSPECIFIED
+    case 1: return 1;  // PRIO_DARWIN_ROLE_UI_FOCAL -> TASK_FOREGROUND_APPLICATION
+    case 2: return 7;  // PRIO_DARWIN_ROLE_UI -> TASK_DEFAULT_APPLICATION
+    case 3: return 6;  // PRIO_DARWIN_ROLE_NON_UI -> TASK_NONUI_APPLICATION
+    case 4: return 2;  // PRIO_DARWIN_ROLE_UI_NON_FOCAL -> TASK_BACKGROUND_APPLICATION
+    case 5: return 7;  // PRIO_DARWIN_ROLE_TAL_LAUNCH -> TASK_DEFAULT_APPLICATION
+    case 6: return 8;  // PRIO_DARWIN_ROLE_DARWIN_BG -> TASK_DARWINBG_APPLICATION
+    case 7: return 9;  // PRIO_DARWIN_ROLE_USER_INIT -> TASK_USER_INIT_APPLICATION
+    default: return -1;
+  }
+}
+
+static int32_t task_role_to_darwin_role(int32_t tr) {
+  switch (tr) {
+    case 1: return 1;  // TASK_FOREGROUND_APPLICATION -> PRIO_DARWIN_ROLE_UI_FOCAL
+    case 2: return 4;  // TASK_BACKGROUND_APPLICATION -> PRIO_DARWIN_ROLE_UI_NON_FOCAL
+    case 6: return 3;  // TASK_NONUI_APPLICATION -> PRIO_DARWIN_ROLE_NON_UI
+    case 7: return 2;  // TASK_DEFAULT_APPLICATION -> PRIO_DARWIN_ROLE_UI
+    case 8: return 6;  // TASK_DARWINBG_APPLICATION -> PRIO_DARWIN_ROLE_DARWIN_BG
+    case 9: return 7;  // TASK_USER_INIT_APPLICATION -> PRIO_DARWIN_ROLE_USER_INIT
+    default: return 0; // PRIO_DARWIN_ROLE_DEFAULT
+  }
+}
+
+int32_t task_role_of_task(int task) {
+  if (task < 0) return 0;
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && !p.exited && p.task == task) return p.task_role;
+  return 0;
+}
+
+bool set_task_role_of_task(int task, int32_t role) {
+  if (task < 0) return false;
+  shm::Hold h(g->lock);
+  for (auto& p : g->procs) {
+    if (p.used && !p.exited && p.task == task) {
+      p.task_role = role;
+      return true;
+    }
+  }
+  return false;
+}
+
+int32_t darwin_role_of_pid(int32_t pid, bool* found) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) {
+    if (found) *found = false;
+    return 0;
+  }
+  if (found) *found = true;
+  return task_role_to_darwin_role(p->task_role);
+}
+
+int set_darwin_role_of_pid(int32_t pid, int32_t darwin_role) {
+  int32_t tr = darwin_role_to_task_role(darwin_role);
+  if (tr < 0) return d::EINVAL_;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return d::ESRCH_;
+  p->task_role = tr;
+  return 0;
+}
+
 trap::Sys setsid() {
   pid_t r = ::setsid();
   if (r < 0) {
@@ -2520,24 +2608,51 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {
-    // Its parent looks for dead children when the process events change: tell it once
-    // the process is gone (a moment; not waited for longer).
-    for (int i = 0; i < 50; ++i) {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    g->recent_kill_ns.store(now_ns, std::memory_order_release);
+    // Wait up to 1.5 s for large multi-hundred-MB app address spaces (e.g. Instagram) to finish
+    // kernel exit teardown into 'Z'/'X' before returning to runningboardd/SpringBoard, and
+    // destroy the victim's Mach task ports immediately so FrontBoard/BackBoard see dead-name
+    // notifications before launching a replacement scene on rapid reopen.
+    bool dead = false;
+    for (int i = 0; i < 750; ++i) {
       char path[40], buf[128];
       snprintf(path, sizeof path, "/proc/%d/stat", hpid);
       int fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) break;
+      if (fd < 0) { dead = true; break; }
       ssize_t n = read(fd, buf, sizeof buf - 1);
       close(fd);
-      if (n <= 0) break;
+      if (n <= 0) { dead = true; break; }
       buf[n] = 0;
       const char* paren = strrchr(buf, ')');
-      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) { dead = true; break; }
       usleep(2000);
+    }
+    if (dead && gpid != self().pid) {
+      int victim_task = -1;
+      {
+        shm::Hold h(g->lock);
+        if (Proc* vp = by_pid(gpid); vp && vp->host_pid == hpid) {
+          victim_task = take_task(*vp);
+        }
+      }
+      if (victim_task >= 0) ipc::task_destroy(victim_task, gpid);
     }
     shm::wake_all(&g->events);
   }
   return trap::Sys::ok();
+}
+
+bool has_recent_kill() {
+  if (!g) return false;
+  const int64_t at = g->recent_kill_ns.load(std::memory_order_acquire);
+  if (at <= 0) return false;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return now >= at && (now - at) < 2000000000LL;
 }
 
 bool path_of(int32_t pid, char* out, size_t cap) {

@@ -1350,6 +1350,22 @@ void clamp_backlight_edr() {
         set_prop(n.props, "backlight-marketing-table", tbl);
       }
     }
+    // ExclaveOS cryptex (and its SILManagerAssets manifest) is not mounted under iDroid, so
+    // disable hardware Secure Indicator Light (SIL) / Exclave advertisement; otherwise
+    // SpringBoard instantiates CASecureIndicatorLayer and aborts with Invalid indicator name.
+    for (auto& n : g_nodes) {
+      if (n.name == "core-brightness") {
+        auto& d = n.props.dict;
+        d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
+          return kv.first == "sil-enabled";
+        }), d.end());
+      } else if ((n.planes & 2) && n.name == "product") {
+        auto& d = n.props.dict;
+        d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
+          return kv.first == "has-exclaves" || kv.first == "exclaves-enabled";
+        }), d.end());
+      }
+    }
   }
   const uint64_t max_milli = (static_cast<uint64_t>(user_max) * 1000ull) >> 16;
   for (auto& n : g_nodes) {
